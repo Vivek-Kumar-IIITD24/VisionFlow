@@ -1,121 +1,180 @@
-VisionFlow
-Real-Time Computer Vision Pipeline for Detection, Tracking & Scene Analysis
--> VisionFlow is a modular, real-time computer vision system built using Python and OpenCV.
-   It processes video streams to perform object detection, object tracking, and scene-level analysis, with a clean architecture designed for scalability and real-world applications.
+VisionFlow (Real-Time Computer Vision Pipeline)
 
-GitHub Repository:
--> https://github.com/Vivek-Kumar-IIITD24/VisionFlow
+A modular real-time computer vision system built using Python and OpenCV, designed for object detection, tracking, and scene-level analysis on video streams. The project emphasizes clean architecture, scalability, and practical real-world use cases.
 
-* Why VisionFlow?
- -> Modern applications like smart surveillance, traffic monitoring, and video analytics require fast and extensible vision pipelines. VisionFlow provides a clean, extensible base to build and experiment with such systems.
+Features
+Core Capabilities
 
-* Key Features
-1. Object Detection Pipeline
-2. Multi-Object Tracking
-3. Scene-Level Analysis
-4. Visual Overlays (Bounding boxes, labels)
-5. Video File Processing
-6. Modular & Scalable Code Structure
-7. Real-time frame-by-frame processing
+Real-time video frame processing
 
-* Project Architecture
+Object detection pipeline
+
+Multi-object tracking support
+
+Scene-level analysis
+
+Visual overlays (bounding boxes, labels)
+
+System Highlights
+
+Modular and extensible design
+
+Supports video file inputs
+
+Clear separation of concerns
+
+Optimized for experimentation and research
+
+Architecture
+
+The project follows a modular layered architecture:
+
+Input Layer – Video loading and frame extraction
+
+Detection Layer – Object detection logic
+
+Tracking Layer – Object identity persistence across frames
+
+Analysis Layer – Scene-level understanding
+
+Visualization Layer – Drawing overlays and results
+
+Each module is independently extensible, making the system easy to scale or integrate with deep learning models.
+
+Project Structure
 VisionFlow/
 │
 ├── core/
 │   ├── detector.py        # Object detection logic
 │   ├── tracker.py         # Object tracking logic
-│   ├── scene_analyzer.py  # Scene understanding & analysis
+│   ├── scene_analyzer.py  # Scene analysis
 │
 ├── utils/
 │   ├── video_loader.py    # Video input handling
-│   ├── ui_draw.py         # Visualization & overlays
+│   ├── ui_draw.py         # Visualization utilities
 │
-├── config.py              # Configuration parameters
+├── config.py              # Configuration settings
 ├── main.py                # Application entry point
 ├── requirements.txt       # Dependencies
 ├── .gitignore
 └── README.md
 
-* Tech Stack Used :
-  
-🔹 Programming Language
-Python 3
-🔹 Libraries & Tools
--> OpenCV – video processing & computer vision
--> NumPy – numerical operations
--> Git & GitHub – version control
-🔹 Core Concepts
--> Computer Vision
--> Object Detection & Tracking
--> Modular Software Design
--> Real-Time Video Processing
+Detection & Tracking Flow
 
- * Installation & Setup Guide
+Video frames are read sequentially
+
+Objects are detected per frame
+
+Tracking assigns consistent IDs across frames
+
+Scene analyzer derives contextual insights
+
+Results are rendered with visual annotations
+
+Tech Stack
+
+Language: Python 3
+
+Libraries:
+
+OpenCV
+
+NumPy
+
+Tools:
+
+Git & GitHub
+
+Concepts Used:
+
+Computer Vision
+
+Object Detection & Tracking
+
+Real-Time Processing
+
+Modular Software Design
+
+How to Run
 1. Clone the Repository
- -> git clone https://github.com/Vivek-Kumar-IIITD24/VisionFlow.git
-    cd VisionFlow
+git clone https://github.com/Vivek-Kumar-IIITD24/VisionFlow.git
+cd VisionFlow
 
-2️. Create Virtual Environment (Recommended)
--> python -m venv venv
+2. Create Virtual Environment (Recommended)
+python -m venv venv
 
 
-* Activate it:
--> Windows
--> venv\Scripts\activate
--> Linux / macOS
--> source venv/bin/activate
+Activate:
+
+Windows
+
+venv\Scripts\activate
+
+
+Linux / macOS
+
+source venv/bin/activate
 
 3. Install Dependencies
--> pip install -r requirements.txt
+pip install -r requirements.txt
 
-* How to Use VisionFlow
-1️. Configure Input Video :
--> Open config.py or video_loader.py
--> Set the path to your input video file
+4. Run the Application
+python main.py
 
-* Example:
-VIDEO_PATH = "path/to/video.mp4"
+Configuration
 
-2️. Run the Application
--> python main.py
+Input video path can be set in config.py
 
-3️. Output :
--> Video frames will be processed in real time
--> Objects will be detected, tracked, and visualized
--> Scene-level insights will be displayed using overlays
+Detection and visualization parameters are configurable
 
-4. Demo
-Demo videos are not stored in the repository due to GitHub size limits.
+Easily extendable to integrate deep learning models (YOLO, SSD, etc.)
 
-You can:
+Use Cases
 
-Add your own video locally
-Or link a demo video (YouTube / Drive) here
+Smart surveillance systems
 
-Example:
-Demo Video: https://your-demo-link
-Real-World Use Cases
-Smart Surveillance Systems
-Traffic Monitoring & Analysis
-Crowd Monitoring
-AI-based Video Analytics
-Academic Projects & Hackathons
+Traffic and crowd monitoring
 
-* Future Enhancements
-* Deep Learning-based Detection (YOLO / SSD)
-* Live Webcam Support
-* Analytics Dashboard (FPS, counts, trends)
-* Behavior & Anomaly Detection
-* Cloud Deployment Support
-* Author
+Video analytics platforms
+
+Academic and research projects
+
+Hackathons and prototypes
+
+Limitations
+
+Currently supports video file input only
+
+Deep learning-based models not integrated by default
+
+Demo videos excluded due to GitHub file size limits
+
+Future Scope
+
+YOLO / CNN-based object detection
+
+Webcam and live stream support
+
+Performance metrics (FPS, object counts)
+
+Cloud and edge deployment
+
+Dashboard-based analytics
+
+Author
 
 Vivek Kumar
-Computer Science Student
-Interested in Computer Vision, AI, and Real-World Problem Solving
+B.Tech Computer Science
+IIIT Delhi
 
- -> GitHub: https://github.com/Vivek-Kumar-IIITD24
+🔗 GitHub: https://github.com/Vivek-Kumar-IIITD24
+
+Repository Link
+
+👉 https://github.com/Vivek-Kumar-IIITD24/VisionFlow
  
 **License
 This project is open-source and available for learning and experimentation.
 
 ⭐ If you find this project useful, consider giving it a star!
+
