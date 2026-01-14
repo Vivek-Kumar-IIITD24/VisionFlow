@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+
+# Videos
+*.mp4
+*.avi
+*.mov
