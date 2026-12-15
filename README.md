@@ -1,124 +1,44 @@
-# VisionFlow (Real-Time Computer Vision Pipeline)
+# VisionFlow — Traffic Analytics
 
-A modular real-time computer vision system built using **Python and OpenCV**, designed for object detection, tracking, and scene-level analysis on video streams. The project emphasizes clean architecture, scalability, and practical real-world use cases.
+A real-time browser-based computer vision pipeline built with **React, TypeScript, Vite, and HTML5 Canvas**, migrated from the Python/OpenCV VisionFlow architecture. It performs adaptive Day/Night scene analysis, MOG2-style background subtraction, morphological noise filtering, Euclidean multi-object tracking, line-crossing vehicle counting, and optical-flow traffic density estimation directly in the browser.
 
 ## Features
 
-### Core Capabilities
-- Real-time video frame processing
-- Object detection pipeline
-- Multi-object tracking support
-- Scene-level analysis
-- Visual overlays (bounding boxes, labels)
-
-### System Highlights
-- Modular and extensible design
-- Supports video file inputs
-- Clear separation of concerns
-- Optimized for experimentation and research
-
-## Architecture
-
-The project follows a **modular layered architecture**:
-
-- **Input Layer** – Video loading and frame extraction  
-- **Detection Layer** – Object detection logic  
-- **Tracking Layer** – Object identity persistence across frames  
-- **Analysis Layer** – Scene-level understanding  
-- **Visualization Layer** – Drawing overlays and results  
-
-Each module is independently extensible, making the system easy to scale or integrate with deep learning models.
+- **Automatic Day / Night Scene Analysis**: Evaluates mean grayscale luminance (`> 60` selects `DAY`, otherwise `NIGHT`) and applies matching ROI and variance parameters, with optional manual override.
+- **Adaptive Background Subtraction & Contour Detection**: Segments moving vehicles inside the configurable Region of Interest (`ROI`) using a running Gaussian background model, morphological opening/closing, and area/aspect-ratio contour filtering.
+- **Euclidean Multi-Object Tracking (`EuclideanDistTracker`)**: Persists numeric track IDs and frame lifetimes across consecutive frames, counting vehicles once when `life >= 3` and centroid crosses `line_y`.
+- **Optical-Flow Traffic Density**: Computes rolling 10-frame spatial-temporal gradient motion density inside the ROI with a live sparkline readout.
+- **Multiple Video Inputs**: Built-in deterministic **Night Highway**, **Day Highway**, and **Rush Hour** traffic feeds, plus local video file upload (`.mp4`, `.webm`, `.mov`) and live webcam support.
+- **Live Visualization Layers & Export**: Toggle bounding boxes, ROI & counting line, live foreground mask, trajectory trails, and classic HUD overlay, or export counted vehicle crossings to CSV.
 
 ## Project Structure
 
-VisionFlow/
-│
+```text
+src/
 ├── core/
-│ ├── detector.py # Object detection logic
-│ ├── tracker.py # Object tracking logic
-│ ├── scene_analyzer.py # Scene analysis
-│
+│   ├── config.ts            # Day/Night presets, ROI/line defaults, AppState
+│   ├── sceneAnalyzer.ts     # Frame brightness classification (DAY vs NIGHT)
+│   ├── detector.ts          # Adaptive background subtraction & contour extraction
+│   ├── tracker.ts           # EuclideanDistTracker & VehicleCounter
+│   ├── densityEstimator.ts  # 10-frame rolling optical-flow motion density
+│   ├── trafficSimulator.ts  # Built-in Night, Day, and Rush Hour highway streams
+│   └── pipeline.test.ts     # Unit tests (node:test via tsx)
 ├── utils/
-│ ├── video_loader.py # Video input handling
-│ ├── ui_draw.py # Visualization utilities
-│
-├── config.py # Configuration settings
-├── main.py # Application entry point
-├── requirements.txt # Dependencies
-├── .gitignore
-└── README.md
+│   └── uiDraw.ts            # Canvas annotation renderer (boxes, ROI, FG mask, HUD)
+├── components/
+│   ├── TopBar.tsx           # Navigation header & video file upload trigger
+│   ├── MetricsBar.tsx       # Live count, scene mode, density sparkline, active tracks
+│   ├── PipelineControls.tsx # Start/Pause/Resume, Step, Reset, source & overlay toggles
+│   └── InspectorSidebar.tsx # Real-time CV parameter sliders & CSV event log
+└── App.tsx                  # Real-time 30 FPS pipeline orchestration
+```
 
-## Detection & Tracking Flow
+## Scripts
 
-- Video frames are read sequentially
-- Objects are detected per frame
-- Tracking assigns consistent IDs across frames
-- Scene analyzer derives contextual insights
-- Results are rendered with visual annotations
-
-## Tech Stack
-
-- **Language:** Python 3
-- **Libraries:**
-  - OpenCV
-  - NumPy
-- **Tools:**
-  - Git
-  - GitHub
-- **Concepts Used:**
-  - Computer Vision
-  - Object Detection & Tracking
-  - Real-Time Processing
-  - Modular Software Design
-
-## How to Run
-
-### 1. Clone the Repository
-bash
-git clone https://github.com/Vivek-Kumar-IIITD24/VisionFlow.git
-cd VisionFlow
-
-### 2. Create Virtual Environment (Recommended)
-python -m venv venv
-
-## Windows
-- venv\Scripts\activate
-  
-## Linux / macOS
-source venv/bin/activate
-
-### 3. Install Dependencies
-pip install -r requirements.txt
-
-### 4. Run the Application
-python main.py
-
-### Use Cases
-- Smart surveillance systems
-- Traffic and crowd monitoring
-- Video analytics platforms
-- Academic and research projects
-- Hackathons and prototypes
-
-### Future Scope
-
-- YOLO / CNN-based object detection
-- Webcam and live stream support
-- Performance metrics (FPS, object counts)
-- Cloud and edge deployment
-- Analytics dashboard integration
-
-Vivek Kumar
-B.Tech Computer Science
-IIIT Delhi
--> GitHub: https://github.com/Vivek-Kumar-IIITD24
-
-## Repository Link
-👉 https://github.com/Vivek-Kumar-IIITD24/VisionFlow
- 
-## License
-This project is open-source and available for learning and experimentation.
-
-## ⭐ If you find this project useful, consider giving it a star!
-
-
+```bash
+npm install
+npm run dev      # Starts Vite dev server on http://0.0.0.0:3000
+npm run test     # Runs core CV unit tests via tsx --test
+npm run lint     # Type-checks the project with tsc --noEmit
+npm run build    # Builds production bundle
+```

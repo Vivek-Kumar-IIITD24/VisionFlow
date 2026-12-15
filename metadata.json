@@ -1,0 +1,5 @@
+{
+  "name": "VisionFlow - Traffic Analytics",
+  "description": "Real-time computer vision pipeline for traffic object detection, Euclidean multi-object tracking, day/night scene analysis, and optical-flow density monitoring.",
+  "requestFramePermissions": ["camera"]
+}

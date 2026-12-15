@@ -1,7 +1,14 @@
-__pycache__/
-*.pyc
+# Dependencies & Build
+node_modules/
+dist/
+.playwright-cli/
 
 # Videos
 *.mp4
 *.avi
 *.mov
+*.webm
+
+# Environment
+.env
+.env.local
