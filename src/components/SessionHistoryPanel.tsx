@@ -23,6 +23,8 @@ interface SessionHistoryPanelProps {
   backendConfigured: boolean;
   pendingEventCount: number;
   pendingComparisonCount: number;
+  pendingCompletionCount?: number;
+  pendingDeleteCount?: number;
   lastSyncedAtIso: string | null;
   lastError: string | null;
   sessions: TrackedSessionRecord[];
@@ -30,7 +32,7 @@ interface SessionHistoryPanelProps {
   onCheckConnection: () => void;
   onRetrySync: () => void;
   onFetchSummary: (localId: string) => Promise<SessionSummaryDto | null>;
-  onDeleteSession: (localId: string) => Promise<void>;
+  onDeleteSession: (localId: string) => Promise<boolean | void>;
 }
 
 function PersistenceBadge({
@@ -40,6 +42,17 @@ function PersistenceBadge({
   status: RecordPersistenceStatus;
   isActive: boolean;
 }) {
+  if (status === 'delete_pending') {
+    return (
+      <span
+        data-status="delete_pending"
+        className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/40"
+      >
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        Delete Pending
+      </span>
+    );
+  }
   if (isActive && status === 'saved') {
     return (
       <span className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -98,6 +111,8 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
   backendConfigured,
   pendingEventCount,
   pendingComparisonCount,
+  pendingCompletionCount = 0,
+  pendingDeleteCount = 0,
   lastSyncedAtIso,
   lastError,
   sessions,
@@ -122,7 +137,10 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
     setRemoteSummary(null);
     setSummaryError(null);
 
-    if (!session.backendSessionId) {
+    if (
+      !session.backendSessionId ||
+      session.persistenceStatus === 'delete_pending'
+    ) {
       return;
     }
 
@@ -142,8 +160,8 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
   };
 
   const handleDelete = async (localId: string) => {
-    await onDeleteSession(localId);
-    if (selectedLocalId === localId) {
+    const confirmed = await onDeleteSession(localId);
+    if (confirmed !== false && selectedLocalId === localId) {
       setSelectedLocalId(null);
       setRemoteSummary(null);
     }
@@ -190,6 +208,12 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
             {' · '}Pending queue:{' '}
             <span className="font-mono text-slate-200">
               {pendingEventCount} events, {pendingComparisonCount} comparisons
+              {pendingCompletionCount > 0
+                ? `, ${pendingCompletionCount} finalizations`
+                : ''}
+              {pendingDeleteCount > 0
+                ? `, ${pendingDeleteCount} deletions`
+                : ''}
             </span>
             {lastSyncedAtIso && (
               <>
@@ -224,20 +248,26 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
         </div>
       </div>
 
-      {/* Security & Privacy Scope Note */}
-      <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-[#0D131F] px-4 py-2.5 text-xs text-slate-300">
+      {/* Security & Current-Tab Scope Note */}
+      <div
+        data-testid="session-scope-notice"
+        className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-[#0D131F] px-4 py-2.5 text-xs text-slate-300"
+      >
         <ShieldCheck
           className="mt-0.5 h-4 w-4 shrink-0 text-sky-400"
           aria-hidden="true"
         />
-        <p>
+        <p className="leading-relaxed">
           <span className="font-semibold text-slate-100">
-            Session-scoped privacy:
+            Current-tab anonymous session history:
           </span>{' '}
           Video frames and YOLOX inference stay in your browser—only structured
-          crossing events and performance summaries are synced. Access tokens are
-          held in memory for this tab only, so you can only inspect or delete
-          sessions created in this browser session.
+          crossing events and performance summaries are synced. Anonymous session
+          access tokens are kept strictly in JavaScript memory (never in
+          localStorage or sessionStorage), so this list shows sessions from the
+          current browser tab only. Reloading or closing the tab clears these
+          in-memory tokens, and previously saved anonymous sessions cannot be
+          rediscovered after a reload.
         </p>
       </div>
 
@@ -356,7 +386,16 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleDelete(session.localId)}
-                            aria-label={`Delete session ${session.sourceLabel}`}
+                            aria-label={
+                              session.persistenceStatus === 'delete_pending'
+                                ? `Retry delete session ${session.sourceLabel}`
+                                : `Delete session ${session.sourceLabel}`
+                            }
+                            title={
+                              session.persistenceStatus === 'delete_pending'
+                                ? 'Retry server deletion'
+                                : 'Delete session'
+                            }
                             className="inline-flex items-center rounded border border-slate-700 bg-slate-900 p-1 text-slate-400 hover:border-red-500/40 hover:text-red-300"
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -392,6 +431,18 @@ export const SessionHistoryPanel: React.FC<SessionHistoryPanelProps> = ({
             </p>
           ) : (
             <div className="mt-3 space-y-4 text-xs">
+              {selectedSession.persistenceStatus === 'delete_pending' && (
+                <div
+                  role="status"
+                  className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] leading-relaxed text-amber-200"
+                >
+                  Server deletion is pending backend connectivity. This record
+                  and its in-memory authorization token are retained in this tab
+                  so deletion will retry automatically when you reconnect or
+                  click <span className="font-semibold">Sync Pending</span>{' '}
+                  (reloading the tab clears in-memory tokens).
+                </div>
+              )}
               {loadingSummary && (
                 <p className="font-mono text-[11px] text-sky-300">
                   Loading live server summary…

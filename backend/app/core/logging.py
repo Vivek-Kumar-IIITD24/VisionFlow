@@ -10,9 +10,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.requests import Request
-from starlette.responses import Response
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -53,34 +52,52 @@ def configure_logging(level: str = "INFO") -> None:
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 
-class RequestLoggingMiddleware(BaseHTTPMiddleware):
-    """Assigns a correlation ID and logs method, route, status, and latency.
+class RequestLoggingMiddleware:
+    """Pure ASGI middleware that assigns a correlation ID and logs request metadata.
 
-    Never logs Authorization headers, raw tokens, request bodies, or secrets.
+    Never logs Authorization headers, raw tokens, request bodies, or secrets, and
+    never buffers streaming request bodies.
     """
 
-    def __init__(self, app: Any) -> None:
-        super().__init__(app)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
         self.logger = logging.getLogger("visionflow.http")
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        incoming_id = request.headers.get("X-Request-ID", "").strip()
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        incoming_id = headers.get("X-Request-ID", "").strip()
         request_id = (
             incoming_id[:64] if incoming_id and incoming_id.isascii() else str(uuid.uuid4())
         )
-        request.state.request_id = request_id
+        scope.setdefault("state", {})["request_id"] = request_id
 
+        method = scope.get("method", "UNKNOWN")
+        route = scope.get("path", "")
+        status_code = 500
         start = time.perf_counter()
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                response_headers = MutableHeaders(scope=message)
+                response_headers["X-Request-ID"] = request_id
+            await send(message)
+
         try:
-            response = await call_next(request)
+            await self.app(scope, receive, send_with_request_id)
         except Exception as exc:
             duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
             self.logger.error(
                 "Unhandled request error",
                 extra={
                     "request_id": request_id,
-                    "method": request.method,
-                    "route": request.url.path,
+                    "method": method,
+                    "route": route,
                     "status_code": 500,
                     "duration_ms": duration_ms,
                     "error_type": type(exc).__name__,
@@ -89,15 +106,13 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             raise
 
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        response.headers["X-Request-ID"] = request_id
         self.logger.info(
             "HTTP request completed",
             extra={
                 "request_id": request_id,
-                "method": request.method,
-                "route": request.url.path,
-                "status_code": response.status_code,
+                "method": method,
+                "route": route,
+                "status_code": status_code,
                 "duration_ms": duration_ms,
             },
         )
-        return response

@@ -5,46 +5,106 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.responses import JSONResponse, Response
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.router import api_v1_router
 from app.api.v1.health import router as health_router
 from app.core.config import Settings, get_settings
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import PayloadTooLargeError, register_exception_handlers
 from app.core.logging import RequestLoggingMiddleware, configure_logging
 from app.database.session import db_manager
 
 
-class MaxBodySizeMiddleware(BaseHTTPMiddleware):
-    """Rejects oversized HTTP payloads early to protect memory and database resources."""
+class MaxBodySizeMiddleware:
+    """Pure ASGI middleware enforcing request body limits on actual streamed bytes.
 
-    def __init__(self, app: FastAPI, max_bytes: int) -> None:
-        super().__init__(app)
+    Rejects requests immediately when Content-Length exceeds max_bytes, AND wraps
+    the ASGI receive channel to count received bytes incrementally for chunked,
+    streamed, or headerless requests without buffering oversized bodies in memory.
+    """
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
         self.max_bytes = max_bytes
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        content_length = request.headers.get("content-length")
+    def _build_413_response(self, scope: Scope) -> JSONResponse:
+        state = scope.get("state")
+        request_id = state.get("request_id") if isinstance(state, dict) else None
+        return JSONResponse(
+            status_code=413,
+            content={
+                "error": {
+                    "code": "PAYLOAD_TOO_LARGE",
+                    "message": f"Request body exceeds maximum size of {self.max_bytes} bytes.",
+                    "request_id": request_id,
+                }
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        content_length = headers.get("content-length")
         if content_length is not None:
             try:
                 if int(content_length) > self.max_bytes:
-                    return JSONResponse(
-                        status_code=413,
-                        content={
-                            "error": {
-                                "code": "PAYLOAD_TOO_LARGE",
-                                "message": (
-                                    f"Request body exceeds maximum size of {self.max_bytes} bytes."
-                                ),
-                                "request_id": getattr(request.state, "request_id", None),
-                            }
-                        },
-                    )
+                    response = self._build_413_response(scope)
+                    await response(scope, receive, send)
+                    return
             except ValueError:
                 pass
-        return await call_next(request)
+
+        bytes_received = 0
+        limit_exceeded = False
+        response_started = False
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            # FastAPI's body-parsing handler catches generic exceptions from receive()
+            # and tries to emit a 400 Bad Request. Suppress that downstream response
+            # whenever the byte limit has already been exceeded so we return 413.
+            if limit_exceeded and not response_started:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def limited_receive() -> Message:
+            nonlocal bytes_received, limit_exceeded
+            message = await receive()
+            msg_type = message["type"]
+            if msg_type == "http.disconnect":
+                return message
+            if msg_type == "http.request":
+                body_chunk = message.get("body", b"")
+                if body_chunk:
+                    bytes_received += len(body_chunk)
+                    if bytes_received > self.max_bytes:
+                        limit_exceeded = True
+                        raise PayloadTooLargeError(
+                            f"Request body exceeds maximum size of {self.max_bytes} bytes."
+                        )
+            return message
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except PayloadTooLargeError:
+            if not response_started:
+                response = self._build_413_response(scope)
+                await response(scope, receive, send)
+                return
+            raise
+
+        if limit_exceeded and not response_started:
+            response = self._build_413_response(scope)
+            await response(scope, receive, send)
 
 
 @asynccontextmanager
@@ -75,6 +135,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings_override
 
+    # Starlette executes middleware in reverse registration order:
+    # RequestLoggingMiddleware -> CORSMiddleware -> MaxBodySizeMiddleware -> FastAPI routes
+    app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.parsed_cors_origins,
@@ -83,7 +146,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
         expose_headers=["X-Request-ID"],
     )
-    app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(RequestLoggingMiddleware)
 
     register_exception_handlers(app, is_production=settings.is_production)

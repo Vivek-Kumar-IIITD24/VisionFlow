@@ -84,6 +84,10 @@ import {
   type StartSessionInput,
   type SyncStateSnapshot,
 } from './services/sessionSyncManager';
+import {
+  buildSessionStatsSnapshot,
+  finalizeSessionBeforeDetectorSwitch,
+} from './core/sessionStatsBuilder';
 import type { BackendSourceType } from './services/sessionService';
 
 const TARGET_FPS = 30;
@@ -284,6 +288,8 @@ export function App() {
   const uploadedFileNameRef = useRef<string | null>(uploadedFileName);
   const modelStateRef = useRef<ModelStateSnapshot>(modelState);
   const videoInputStateRef = useRef<VideoInputState>(videoInputState);
+  // Tracks the actual execution provider used by the currently active analysis session
+  const activeSessionProviderRef = useRef<string>('canvas-cpu');
 
   useEffect(() => {
     uploadedFileNameRef.current = uploadedFileName;
@@ -365,7 +371,27 @@ export function App() {
       void manager.checkConnection();
     };
     const handlePageHide = () => {
-      manager.flushBestEffortOnUnload();
+      const method = detectionMethodRef.current;
+      const isYolox = method === 'yolox';
+      const provider = isYolox
+        ? (modelStateRef.current.activeProvider ??
+          activeSessionProviderRef.current ??
+          'unloaded')
+        : 'canvas-cpu';
+      void manager.flushBestEffortOnUnload(
+        buildSessionStatsSnapshot({
+          detectorMethod: method,
+          executionProvider: provider,
+          totalProcessedFrames: frameCountRef.current,
+          totalDetections: totalDetectionsRef.current,
+          totalCounted: counterRef.current.vehicleCount,
+          positiveDirectionCount: counterRef.current.positiveDirectionCount,
+          negativeDirectionCount: counterRef.current.negativeDirectionCount,
+          classCounts: counterRef.current.classCounts,
+          perf: perfMonitorRef.current.getSnapshot(),
+          lastRoadOccupancyPct: lastOccupancyRef.current,
+        }),
+      );
     };
 
     window.addEventListener('online', handleOnline);
@@ -420,26 +446,38 @@ export function App() {
     };
   }, []);
 
-  const buildCurrentSessionStats = useCallback((): SessionStatsSnapshot => {
-    const snap = perfMonitorRef.current.getSnapshot();
-    const isYolox = detectionMethodRef.current === 'yolox';
-    return {
-      executionProvider: isYolox
-        ? (modelStateRef.current.activeProvider ?? 'unloaded')
-        : 'canvas-cpu',
-      totalProcessedFrames: frameCountRef.current,
-      totalDetections: totalDetectionsRef.current,
-      totalCounted: counterRef.current.vehicleCount,
-      positiveDirectionCount: counterRef.current.positiveDirectionCount,
-      negativeDirectionCount: counterRef.current.negativeDirectionCount,
-      classCounts: { ...counterRef.current.classCounts },
-      averageProcessingFps: snap.processingFps,
-      averagePipelineLatencyMs: snap.avgFramePipelineMs,
-      p95PipelineLatencyMs: snap.p95FramePipelineMs,
-      estimatedDroppedFrames: snap.estimatedDroppedFrames,
-      averageRoadOccupancyPct: isYolox ? null : lastOccupancyRef.current,
-    };
-  }, []);
+  const buildCurrentSessionStats = useCallback(
+    (
+      methodOverride?: DetectionMethod,
+      providerOverride?: string | null,
+    ): SessionStatsSnapshot => {
+      const snap = perfMonitorRef.current.getSnapshot();
+      const method = methodOverride ?? detectionMethodRef.current;
+      const isYolox = method === 'yolox';
+      const provider =
+        providerOverride !== undefined
+          ? providerOverride
+          : isYolox
+            ? (modelStateRef.current.activeProvider ??
+              activeSessionProviderRef.current ??
+              'unloaded')
+            : 'canvas-cpu';
+
+      return buildSessionStatsSnapshot({
+        detectorMethod: method,
+        executionProvider: provider,
+        totalProcessedFrames: frameCountRef.current,
+        totalDetections: totalDetectionsRef.current,
+        totalCounted: counterRef.current.vehicleCount,
+        positiveDirectionCount: counterRef.current.positiveDirectionCount,
+        negativeDirectionCount: counterRef.current.negativeDirectionCount,
+        classCounts: counterRef.current.classCounts,
+        perf: snap,
+        lastRoadOccupancyPct: lastOccupancyRef.current,
+      });
+    },
+    [],
+  );
 
   const revokeUploadedUrl = useCallback(() => {
     if (uploadedUrlRef.current) {
@@ -734,12 +772,14 @@ export function App() {
             );
             syncManagerRef.current.enqueueCountedEvents(evalResult.newlyCounted);
           }
+          activeSessionProviderRef.current = 'canvas-cpu';
           if (
+            frameCountRef.current === 1 ||
             evalResult.newlyCounted.length > 0 ||
             frameCountRef.current % 15 === 0
           ) {
             syncManagerRef.current.updateActiveSessionStats(
-              buildCurrentSessionStats(),
+              buildCurrentSessionStats('classical', 'canvas-cpu'),
               frameCountRef.current % 60 === 0,
             );
           }
@@ -887,12 +927,18 @@ export function App() {
             );
             syncManagerRef.current.enqueueCountedEvents(evalResult.newlyCounted);
           }
+          const currentProvider =
+            modelStateRef.current.activeProvider ??
+            activeSessionProviderRef.current ??
+            'unloaded';
+          activeSessionProviderRef.current = currentProvider;
           if (
+            frameCountRef.current === 1 ||
             evalResult.newlyCounted.length > 0 ||
             frameCountRef.current % 15 === 0
           ) {
             syncManagerRef.current.updateActiveSessionStats(
-              buildCurrentSessionStats(),
+              buildCurrentSessionStats('yolox', currentProvider),
               frameCountRef.current % 30 === 0,
             );
           }
@@ -935,8 +981,15 @@ export function App() {
    * and loaded ONNX model session.
    */
   const resetPipelineState = useCallback(
-    (nextState: AppState = AppState.Ready, reconfigureScene = true) => {
-      if (syncManagerRef.current.getActiveLocalSessionId()) {
+    (
+      nextState: AppState = AppState.Ready,
+      reconfigureScene = true,
+      options?: { skipSessionComplete?: boolean },
+    ) => {
+      if (
+        !options?.skipSessionComplete &&
+        syncManagerRef.current.getActiveLocalSessionId()
+      ) {
         void syncManagerRef.current.completeActiveSession(
           buildCurrentSessionStats(),
         );
@@ -1126,17 +1179,47 @@ export function App() {
   }, [appState, sourceId]);
 
   const handleSelectDetectionMethod = (nextMethod: DetectionMethod) => {
-    if (nextMethod === detectionMethodRef.current) return;
+    const previousMethod = detectionMethodRef.current;
+    if (nextMethod === previousMethod) return;
     setStreamError(null);
     runGenerationRef.current += 1;
 
-    if (nextMethod === 'classical') {
-      yoloxDetectorRef.current.cancelLoading();
-    }
+    // Capture outgoing session metadata BEFORE mutating detector refs or cancelling YOLOX state
+    const previousProvider =
+      previousMethod === 'yolox'
+        ? (modelStateRef.current.activeProvider ??
+          activeSessionProviderRef.current ??
+          'unloaded')
+        : 'canvas-cpu';
+    const perfSnap = perfMonitorRef.current.getSnapshot();
 
-    detectionMethodRef.current = nextMethod;
-    setDetectionMethod(nextMethod);
-    resetPipelineState(AppState.Ready, false);
+    void finalizeSessionBeforeDetectorSwitch({
+      syncManager: syncManagerRef.current,
+      outgoingStats: {
+        detectorMethod: previousMethod,
+        executionProvider: previousProvider,
+        totalProcessedFrames: frameCountRef.current,
+        totalDetections: totalDetectionsRef.current,
+        totalCounted: counterRef.current.vehicleCount,
+        positiveDirectionCount: counterRef.current.positiveDirectionCount,
+        negativeDirectionCount: counterRef.current.negativeDirectionCount,
+        classCounts: counterRef.current.classCounts,
+        perf: perfSnap,
+        lastRoadOccupancyPct: lastOccupancyRef.current,
+      },
+      applyNextDetector: () => {
+        if (nextMethod === 'classical') {
+          yoloxDetectorRef.current.cancelLoading();
+        }
+        detectionMethodRef.current = nextMethod;
+        activeSessionProviderRef.current =
+          nextMethod === 'yolox'
+            ? (modelStateRef.current.activeProvider ?? 'unloaded')
+            : 'canvas-cpu';
+        setDetectionMethod(nextMethod);
+        resetPipelineState(AppState.Ready, false, { skipSessionComplete: true });
+      },
+    });
 
     if (nextMethod === 'yolox' && !yoloxDetectorRef.current.isReady()) {
       void initializeYoloxModel();
@@ -1606,7 +1689,10 @@ export function App() {
   const isComparisonView = activeNav === 'comparison';
   const isSessionsView = activeNav === 'sessions';
   const pendingTotal =
-    syncState.pendingEventCount + syncState.pendingComparisonCount;
+    syncState.pendingEventCount +
+    syncState.pendingComparisonCount +
+    syncState.pendingCompletionCount +
+    syncState.pendingDeleteCount;
 
   return (
     <div
@@ -1679,6 +1765,8 @@ export function App() {
             backendConfigured={syncState.backendConfigured}
             pendingEventCount={syncState.pendingEventCount}
             pendingComparisonCount={syncState.pendingComparisonCount}
+            pendingCompletionCount={syncState.pendingCompletionCount}
+            pendingDeleteCount={syncState.pendingDeleteCount}
             lastSyncedAtIso={syncState.lastSyncedAtIso}
             lastError={syncState.lastError}
             sessions={syncState.sessions}

@@ -32,11 +32,12 @@ flowchart LR
   - **Uploaded Video** is the default input (with validation, seek handling, and end-of-video handling).
   - **Webcam access is strictly opt-in** (never requested on page load; explicit *Enable Webcam* and *Stop Camera* controls).
   - Built-in synthetic highway scenarios (*Night Highway*, *Day Highway*, *Rush Hour*).
-- **Full-Stack Persistence & Comparison Lab (Phase 3)**:
-  - **FastAPI + PostgreSQL + Alembic** backend persisting `AnalysisSession`, `VehicleEvent` (idempotent batch ingestion), and `ComparisonRun` records.
-  - **Anonymous Session-Scoped Bearer Tokens**: 256-bit random tokens hashed server-side (`SHA-256` / `HMAC-SHA256`), verified in constant time, held strictly in browser JS memory for the active tab. *(Note: this provides session ownership isolation, not full user accounts.)*
+- **Full-Stack Persistence & Comparison Lab (Phase 3 / 3.1 Hardened)**:
+  - **FastAPI + PostgreSQL + Alembic** backend persisting `AnalysisSession`, `VehicleEvent` (idempotent batch ingestion), and `ComparisonRun` records, protected by pure ASGI streaming request-body size enforcement (`413 PAYLOAD_TOO_LARGE`).
+  - **Anonymous Session-Scoped Bearer Tokens**: 256-bit random tokens hashed server-side (`SHA-256` / `HMAC-SHA256`), verified in constant time, held strictly in browser JS memory for the active tab (never `localStorage` or `sessionStorage`).
+  - **Current-Tab Session History & Safe Offline Deletion**: Inspect current-tab sessions, fetch live backend summaries, retry failed syncs/completions, or delete sessions with `DELETE_PENDING` retention while offline. *(Because anonymous tokens live only in JS memory, reloading or closing the tab clears the local session history list and previously saved anonymous sessions cannot be rediscovered without a future account system; page-unload sync is strictly best-effort via `fetch keepalive`.)*
   - **Comparison Lab**: Operational Classical CV vs. YOLOX side-by-side table, SVG charts, honest findings, backend sync badges, and CSV export *(explicitly an operational comparison, not a ground-truth accuracy benchmark)*.
-  - **Session History UI**: Inspect current browser sessions, fetch aggregated backend summaries, trigger manual sync, or delete sessions with full DB cascade cleanup.
+  - **Offline-Independent Frontend**: In both local dev and `docker-compose.yml`, the frontend starts independently of backend or PostgreSQL health.
 
 ---
 

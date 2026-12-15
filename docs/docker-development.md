@@ -38,9 +38,10 @@ flowchart LR
     PG["postgres:16-alpine\n(pg_isready healthcheck)"] -->|service_healthy| MIG["migrate\n(alembic upgrade head)"]
     MIG -->|service_completed_successfully| API["backend\n(uvicorn :8000,\n/health/ready healthcheck)"]
     PG -->|service_healthy| API
-    API -->|service_healthy| FE["frontend\n(vite :3000)"]
+    FE["frontend\n(vite :3000 — independent startup)"] -. "optional HTTPS REST\n(graceful offline fallback)" .-> API
 ```
 
+- **Frontend Startup Independence**: `frontend` intentionally has **no `depends_on` gate** on `backend` or `postgres`. Even if PostgreSQL is unavailable or the FastAPI container is still starting or unhealthy, the frontend starts immediately and runs all browser-side CV, YOLOX AI, tracking, counting, and CSV export in honest `Offline` / local-only mode.
 - **PostgreSQL Persistence**: Stored in named Docker volume `visionflow_pgdata`. Stopping containers (`docker compose down`) preserves database rows; run `docker compose down -v` only if you want to wipe local development data.
 - **Non-Root Security**: Both `backend/Dockerfile` (`appuser`) and `Dockerfile.frontend` (`node`) run as unprivileged non-root users.
 - **Graceful Shutdown**: `backend/Dockerfile` starts Uvicorn via `exec`, forwarding `SIGTERM` cleanly so active requests and pooled DB connections close cleanly.

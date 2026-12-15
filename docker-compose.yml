@@ -57,14 +57,13 @@ services:
       retries: 6
       start_period: 10s
 
+  # Frontend runs 100% browser-side CV/YOLOX and intentionally has NO depends_on
+  # backend/postgres so it remains available even if the backend or DB is down.
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
     restart: unless-stopped
-    depends_on:
-      backend:
-        condition: service_healthy
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     ports:

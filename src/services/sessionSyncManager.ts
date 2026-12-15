@@ -17,6 +17,7 @@ import {
 import {
   SessionApiService,
   type BackendSourceType,
+  type SessionCompletePayload,
   type SessionCreatePayload,
   type SessionSummaryDto,
   type SessionUpdatePayload,
@@ -29,7 +30,21 @@ export type BackendConnectionStatus =
   | 'pending'
   | 'error';
 
-export type RecordPersistenceStatus = 'local' | 'pending' | 'saved' | 'error';
+export type ComparisonSyncStatus = 'local' | 'pending' | 'saved' | 'error';
+
+export type RecordPersistenceStatus =
+  | ComparisonSyncStatus
+  | 'delete_pending';
+
+export type SessionLifecycleState =
+  | 'LOCAL_CREATED'
+  | 'BACKEND_CREATING'
+  | 'BACKEND_ACTIVE'
+  | 'COMPLETING'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'DELETE_PENDING'
+  | 'DELETED';
 
 export interface StartSessionInput {
   sourceType: BackendSourceType;
@@ -61,6 +76,7 @@ export interface SessionStatsSnapshot {
 export interface TrackedSessionRecord {
   localId: string;
   backendSessionId: string | null;
+  lifecycleState: SessionLifecycleState;
   sourceType: BackendSourceType;
   sourceLabel: string;
   detectorMethod: DetectionMethod;
@@ -93,6 +109,8 @@ export interface SyncStateSnapshot {
   activeLocalSessionId: string | null;
   pendingEventCount: number;
   pendingComparisonCount: number;
+  pendingCompletionCount: number;
+  pendingDeleteCount: number;
   droppedQueueEvents: number;
   lastSyncedAtIso: string | null;
   lastError: string | null;
@@ -120,12 +138,24 @@ const MAX_SESSIONS_RETAINED = 30;
  * Coordinates non-blocking analytics persistence between VisionFlow's browser CV
  * pipeline and the FastAPI/PostgreSQL backend.
  *
- * Security & Resilience design:
+ * Reliability, Privacy & Security design (Phase 3.1):
+ * - Explicit per-session lifecycle state machine:
+ *   LOCAL_CREATED -> BACKEND_CREATING -> BACKEND_ACTIVE -> COMPLETING -> COMPLETED
+ *   plus CANCELLED and ACTIVE -> DELETE_PENDING -> DELETED.
+ * - Backend session creation is deferred until meaningful analysis activity
+ *   (first processed frame, counted event, or comparison run) so zero-frame
+ *   sessions never leak orphaned backend rows; if a backend row already exists
+ *   or creation was in flight when cancelled, it is explicitly deleted.
+ * - All in-flight creation, completion, and deletion promises are tracked and
+ *   deduplicated so completion/deletion always reconcile with in-flight creation.
  * - Session Bearer tokens live exclusively in JS memory for the active browser tab
- *   (never written to localStorage/sessionStorage or query parameters).
- * - Never blocks video playback, Classical CV, or YOLOX inference.
- * - Bounded queues & exponential backoff prevent memory growth during outages.
- * - Never fabricates a "connected" status; requires a live /health/ready or API 2xx.
+ *   (never written to localStorage/sessionStorage or query parameters). While a
+ *   deletion is pending offline, the token is retained in memory until server
+ *   confirmation (or permanent 404/401/403 cleanup), and is cleared immediately
+ *   once deleted.
+ * - Best-effort unload flush attempts pending events, comparison runs, stats,
+ *   completions, and deletes using fetch keepalive, without falsely marking
+ *   unconfirmed operations complete.
  */
 export class SessionSyncManager {
   private readonly client: VisionFlowApiClient;
@@ -138,8 +168,18 @@ export class SessionSyncManager {
   private readonly sessionTokens = new Map<string, string>();
   private readonly sessionsById = new Map<string, TrackedSessionRecord>();
   private readonly sessionOrder: string[] = [];
-  private readonly sessionCreateInFlight = new Map<string, Promise<void>>();
   private readonly sessionCreateInputs = new Map<string, StartSessionInput>();
+
+  // Coordinated async operation trackers (deduplicated per localSessionId)
+  private readonly sessionCreateInFlight = new Map<string, Promise<boolean>>();
+  private readonly sessionCompleteInFlight = new Map<string, Promise<void>>();
+  private readonly sessionDeleteInFlight = new Map<string, Promise<boolean>>();
+
+  // Pending lifecycle work sets so flushPending() never returns early when queues are empty
+  private readonly pendingStatsDirty = new Set<string>();
+  private readonly pendingCompletions = new Set<string>();
+  private readonly pendingDeletes = new Set<string>();
+  private readonly permanentCreateFailures = new Set<string>();
 
   private activeLocalSessionId: string | null = null;
   private eventQueue: QueuedEventItem[] = [];
@@ -148,6 +188,12 @@ export class SessionSyncManager {
 
   private backendReachable = false;
   private isFlushing = false;
+  private activeFlushPromise: Promise<void> | null = null;
+  private currentFlushKeepalive = false;
+  private rerunFlushRequested = false;
+  private rerunFlushForce = false;
+  private rerunFlushKeepalive = false;
+
   private consecutiveFailures = 0;
   private nextRetryAtMs = 0;
   private lastSyncedAtIso: string | null = null;
@@ -156,7 +202,7 @@ export class SessionSyncManager {
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private readonly listeners = new Set<(snap: SyncStateSnapshot) => void>();
   private readonly comparisonSyncListeners = new Set<
-    (clientRunId: string, status: RecordPersistenceStatus, backendId?: string) => void
+    (clientRunId: string, status: ComparisonSyncStatus, backendId?: string) => void
   >();
 
   constructor(options?: {
@@ -170,12 +216,12 @@ export class SessionSyncManager {
     this.comparisonsApi = new ComparisonApiService(this.client);
     this.batchIntervalMs = options?.batchIntervalMs ?? 2500;
 
-    if (options?.enableAutoTimer !== false && typeof globalThis.setInterval === 'function') {
+    if (
+      options?.enableAutoTimer !== false &&
+      typeof globalThis.setInterval === 'function'
+    ) {
       this.flushTimer = globalThis.setInterval(() => {
-        if (
-          this.eventQueue.length > 0 ||
-          this.comparisonQueue.length > 0
-        ) {
+        if (this.hasPendingWork()) {
           void this.flushPending();
         }
       }, this.batchIntervalMs);
@@ -193,7 +239,7 @@ export class SessionSyncManager {
   subscribeComparisonStatus(
     listener: (
       clientRunId: string,
-      status: RecordPersistenceStatus,
+      status: ComparisonSyncStatus,
       backendId?: string,
     ) => void,
   ): () => void {
@@ -212,12 +258,70 @@ export class SessionSyncManager {
 
   private emitComparisonStatus(
     clientRunId: string,
-    status: RecordPersistenceStatus,
+    status: ComparisonSyncStatus,
     backendId?: string,
   ): void {
     for (const listener of this.comparisonSyncListeners) {
       listener(clientRunId, status, backendId);
     }
+  }
+
+  private hasQueuedEventsForSession(localId: string): boolean {
+    return this.eventQueue.some((item) => item.localSessionId === localId);
+  }
+
+  private hasQueuedComparisonsForSession(localId: string): boolean {
+    return this.comparisonQueue.some((item) => item.localSessionId === localId);
+  }
+
+  private hasMeaningfulActivity(record: TrackedSessionRecord): boolean {
+    return (
+      record.totalProcessedFrames > 0 ||
+      this.hasQueuedEventsForSession(record.localId) ||
+      this.hasQueuedComparisonsForSession(record.localId)
+    );
+  }
+
+  private getSessionsNeedingCreation(): TrackedSessionRecord[] {
+    const needed: TrackedSessionRecord[] = [];
+    for (const localId of this.sessionOrder) {
+      const record = this.sessionsById.get(localId);
+      if (!record) continue;
+      if (record.backendSessionId) continue;
+      if (this.pendingDeletes.has(localId)) continue;
+      if (this.permanentCreateFailures.has(localId)) continue;
+      if (
+        record.lifecycleState === 'CANCELLED' ||
+        record.lifecycleState === 'DELETED'
+      ) {
+        continue;
+      }
+      if (this.hasMeaningfulActivity(record)) {
+        needed.push(record);
+      }
+    }
+    return needed;
+  }
+
+  hasPendingWork(): boolean {
+    if (!this.client.isConfigured) return false;
+    return (
+      this.eventQueue.length > 0 ||
+      this.comparisonQueue.length > 0 ||
+      this.pendingDeletes.size > 0 ||
+      this.pendingCompletions.size > 0 ||
+      this.pendingStatsDirty.size > 0 ||
+      this.sessionCreateInFlight.size > 0 ||
+      this.getSessionsNeedingCreation().length > 0
+    );
+  }
+
+  /**
+   * Non-sensitive inspection helper for tests to confirm in-memory token lifecycle
+   * without ever exposing the raw secret token.
+   */
+  hasInMemoryToken(localId: string): boolean {
+    return this.sessionTokens.has(localId);
   }
 
   getConnectionStatus(): BackendConnectionStatus {
@@ -232,7 +336,7 @@ export class SessionSyncManager {
       }
       return 'offline';
     }
-    if (this.eventQueue.length > 0 || this.comparisonQueue.length > 0) {
+    if (this.hasPendingWork()) {
       return this.lastError ? 'error' : 'pending';
     }
     return 'connected';
@@ -250,6 +354,8 @@ export class SessionSyncManager {
       activeLocalSessionId: this.activeLocalSessionId,
       pendingEventCount: this.eventQueue.length,
       pendingComparisonCount: this.comparisonQueue.length,
+      pendingCompletionCount: this.pendingCompletions.size,
+      pendingDeleteCount: this.pendingDeletes.size,
       droppedQueueEvents: this.droppedQueueEvents,
       lastSyncedAtIso: this.lastSyncedAtIso,
       lastError: this.lastError,
@@ -300,13 +406,26 @@ export class SessionSyncManager {
   }
 
   /**
-   * Starts a tracked analysis session only when a real analysis run begins.
-   * Safe against duplicate rapid clicks and completely non-blocking.
+   * Starts a local analysis session record when a real analysis run begins.
+   *
+   * By default, backend session creation is deferred until meaningful analysis
+   * activity (first processed frame, counted event, or comparison run) so zero-frame
+   * cancellations never create orphaned backend rows. Callers may pass
+   * `{ eagerCreate: true }` if immediate creation is explicitly desired.
    */
-  ensureActiveSession(input: StartSessionInput): string {
+  ensureActiveSession(
+    input: StartSessionInput,
+    options?: { eagerCreate?: boolean },
+  ): string {
     if (this.activeLocalSessionId) {
       const existing = this.sessionsById.get(this.activeLocalSessionId);
-      if (existing && existing.endedAtIso === null) {
+      if (
+        existing &&
+        existing.endedAtIso === null &&
+        existing.lifecycleState !== 'DELETE_PENDING' &&
+        existing.lifecycleState !== 'DELETED' &&
+        existing.lifecycleState !== 'CANCELLED'
+      ) {
         return this.activeLocalSessionId;
       }
     }
@@ -315,6 +434,7 @@ export class SessionSyncManager {
     const record: TrackedSessionRecord = {
       localId,
       backendSessionId: null,
+      lifecycleState: 'LOCAL_CREATED',
       sourceType: input.sourceType,
       sourceLabel: input.sourceLabel,
       detectorMethod: input.detectorMethod,
@@ -346,36 +466,109 @@ export class SessionSyncManager {
     this.sessionCreateInputs.set(localId, input);
     this.activeLocalSessionId = localId;
 
-    // Trim oldest inactive sessions to keep browser memory bounded
-    while (this.sessionOrder.length > MAX_SESSIONS_RETAINED) {
-      const oldest = this.sessionOrder.pop();
-      if (oldest && oldest !== this.activeLocalSessionId) {
-        this.sessionsById.delete(oldest);
-        this.sessionTokens.delete(oldest);
-        this.sessionCreateInputs.delete(oldest);
-      }
-    }
+    this.trimInactiveSessions();
 
     this.emit();
-    void this.ensureBackendSessionCreated(localId);
+    if (options?.eagerCreate && this.client.isConfigured) {
+      void this.ensureBackendSessionCreated(localId);
+    }
     return localId;
   }
 
-  private async ensureBackendSessionCreated(localId: string): Promise<void> {
-    if (!this.client.isConfigured) return;
+  private trimInactiveSessions(): void {
+    while (this.sessionOrder.length > MAX_SESSIONS_RETAINED) {
+      // Find oldest completed/local session that has no pending lifecycle work
+      let evictIndex = -1;
+      for (let i = this.sessionOrder.length - 1; i >= 0; i -= 1) {
+        const candidateId = this.sessionOrder[i];
+        if (
+          candidateId === this.activeLocalSessionId ||
+          this.pendingDeletes.has(candidateId) ||
+          this.pendingCompletions.has(candidateId) ||
+          this.pendingStatsDirty.has(candidateId) ||
+          this.sessionCreateInFlight.has(candidateId) ||
+          this.hasQueuedEventsForSession(candidateId) ||
+          this.hasQueuedComparisonsForSession(candidateId)
+        ) {
+          continue;
+        }
+        evictIndex = i;
+        break;
+      }
+      if (evictIndex < 0) break;
+      const [evicted] = this.sessionOrder.splice(evictIndex, 1);
+      if (evicted) {
+        this.sessionsById.delete(evicted);
+        this.sessionTokens.delete(evicted);
+        this.sessionCreateInputs.delete(evicted);
+        this.permanentCreateFailures.delete(evicted);
+      }
+    }
+  }
+
+  private buildUpdatePayload(record: TrackedSessionRecord): SessionUpdatePayload {
+    return {
+      execution_provider: record.executionProvider,
+      total_processed_frames: record.totalProcessedFrames,
+      total_detections: record.totalDetections,
+      total_counted: record.totalCounted,
+      positive_direction_count: record.positiveDirectionCount,
+      negative_direction_count: record.negativeDirectionCount,
+      average_processing_fps: Number(record.averageProcessingFps.toFixed(2)),
+      average_pipeline_latency_ms: Number(
+        record.averagePipelineLatencyMs.toFixed(2),
+      ),
+      p95_pipeline_latency_ms: Number(record.p95PipelineLatencyMs.toFixed(2)),
+      estimated_dropped_frames: record.estimatedDroppedFrames,
+      average_road_occupancy_pct:
+        record.detectorMethod === 'yolox' ? null : record.averageRoadOccupancyPct,
+    };
+  }
+
+  private buildCompletePayload(
+    record: TrackedSessionRecord,
+  ): SessionCompletePayload {
+    return {
+      ...this.buildUpdatePayload(record),
+      ended_at: record.endedAtIso ?? new Date().toISOString(),
+    };
+  }
+
+  private async ensureBackendSessionCreated(
+    localId: string,
+    options?: { keepalive?: boolean },
+  ): Promise<boolean> {
+    if (!this.client.isConfigured) return false;
+
     const record = this.sessionsById.get(localId);
-    if (!record || record.backendSessionId) return;
+    if (!record) return false;
+    if (record.backendSessionId) return true;
+    if (this.permanentCreateFailures.has(localId)) return false;
+    if (
+      record.lifecycleState === 'CANCELLED' ||
+      record.lifecycleState === 'DELETED'
+    ) {
+      return false;
+    }
 
     const existingPromise = this.sessionCreateInFlight.get(localId);
     if (existingPromise) {
-      await existingPromise;
-      return;
+      return existingPromise;
     }
 
     const input = this.sessionCreateInputs.get(localId);
-    if (!input) return;
+    if (!input) return false;
 
-    const promise = (async () => {
+    if (
+      record.lifecycleState === 'LOCAL_CREATED' &&
+      !this.pendingDeletes.has(localId)
+    ) {
+      record.lifecycleState = 'BACKEND_CREATING';
+      record.persistenceStatus = 'pending';
+      this.emit();
+    }
+
+    const promise = (async (): Promise<boolean> => {
       try {
         const payload: SessionCreatePayload = {
           source_type: input.sourceType,
@@ -383,27 +576,62 @@ export class SessionSyncManager {
           detector_method: input.detectorMethod,
           model_name: input.modelName,
           model_version: input.modelVersion,
-          execution_provider: input.executionProvider,
+          execution_provider: record.executionProvider ?? input.executionProvider,
           video_width: input.videoWidth,
           video_height: input.videoHeight,
           settings_json: input.settingsJson,
           started_at: record.startedAtIso,
         };
-        const created = await this.sessionsApi.createSession(payload);
+        const created = await this.sessionsApi.createSession(
+          payload,
+          options?.keepalive ?? false,
+        );
         record.backendSessionId = created.session.id;
-        record.persistenceStatus = 'saved';
-        record.lastError = null;
         this.sessionTokens.set(localId, created.access_token);
+        record.lastError = null;
         this.backendReachable = true;
         this.consecutiveFailures = 0;
+        this.nextRetryAtMs = 0;
         this.lastSyncedAtIso = new Date().toISOString();
         this.lastError = null;
+
+        if (this.pendingDeletes.has(localId)) {
+          record.lifecycleState = 'DELETE_PENDING';
+          record.persistenceStatus = 'delete_pending';
+        } else if (this.pendingCompletions.has(localId)) {
+          record.lifecycleState = 'COMPLETING';
+          record.persistenceStatus = 'pending';
+        } else {
+          record.lifecycleState = 'BACKEND_ACTIVE';
+          record.persistenceStatus = 'saved';
+          if (record.totalProcessedFrames > 0) {
+            this.pendingStatsDirty.add(localId);
+          }
+        }
+        return true;
       } catch (err) {
-        this.handleNetworkFailure(err);
-        record.persistenceStatus =
-          err instanceof ApiClientError && !err.retryable ? 'error' : 'local';
+        const isPermanent = err instanceof ApiClientError && !err.retryable;
+        if (isPermanent) {
+          this.permanentCreateFailures.add(localId);
+          record.persistenceStatus = 'error';
+          this.pendingCompletions.delete(localId);
+          this.pendingStatsDirty.delete(localId);
+        } else {
+          this.handleNetworkFailure(err);
+          record.persistenceStatus = this.pendingDeletes.has(localId)
+            ? 'delete_pending'
+            : 'pending';
+        }
+        if (
+          record.lifecycleState === 'BACKEND_CREATING' &&
+          !this.pendingCompletions.has(localId) &&
+          !this.pendingDeletes.has(localId)
+        ) {
+          record.lifecycleState = 'LOCAL_CREATED';
+        }
         record.lastError =
           err instanceof Error ? err.message : 'Unable to persist session.';
+        return false;
       } finally {
         this.sessionCreateInFlight.delete(localId);
         this.emit();
@@ -411,21 +639,13 @@ export class SessionSyncManager {
     })();
 
     this.sessionCreateInFlight.set(localId, promise);
-    await promise;
+    return promise;
   }
 
-  /**
-   * Updates local stats for the active session and optionally pushes a PATCH update.
-   */
-  updateActiveSessionStats(
+  private applyStatsToRecord(
+    record: TrackedSessionRecord,
     stats: SessionStatsSnapshot,
-    pushRemote = false,
   ): void {
-    const localId = this.activeLocalSessionId;
-    if (!localId) return;
-    const record = this.sessionsById.get(localId);
-    if (!record) return;
-
     record.executionProvider = stats.executionProvider ?? record.executionProvider;
     record.totalProcessedFrames = stats.totalProcessedFrames;
     record.totalDetections = stats.totalDetections;
@@ -439,40 +659,85 @@ export class SessionSyncManager {
     record.estimatedDroppedFrames = stats.estimatedDroppedFrames;
     record.averageRoadOccupancyPct =
       record.detectorMethod === 'yolox' ? null : stats.averageRoadOccupancyPct;
+  }
+
+  /**
+   * Updates local stats for the active session, triggers deferred backend session
+   * creation once the first frame is processed, and optionally pushes a PATCH update.
+   */
+  updateActiveSessionStats(
+    stats: SessionStatsSnapshot,
+    pushRemote = false,
+  ): void {
+    const localId = this.activeLocalSessionId;
+    if (!localId) return;
+    const record = this.sessionsById.get(localId);
+    if (
+      !record ||
+      record.lifecycleState === 'DELETE_PENDING' ||
+      record.lifecycleState === 'DELETED'
+    ) {
+      return;
+    }
+
+    this.applyStatsToRecord(record, stats);
+
+    if (this.client.isConfigured && record.totalProcessedFrames > 0) {
+      if (pushRemote) {
+        this.pendingStatsDirty.add(localId);
+      }
+      if (!record.backendSessionId && !this.sessionCreateInFlight.has(localId)) {
+        // Trigger deferred creation once meaningful processing starts
+        void this.ensureBackendSessionCreated(localId);
+      } else if (pushRemote && record.backendSessionId) {
+        void this.syncSessionStats(localId, false);
+      }
+    }
 
     this.emit();
+  }
 
-    if (pushRemote && record.backendSessionId) {
-      const token = this.sessionTokens.get(localId);
-      if (token) {
-        const patch: SessionUpdatePayload = {
-          execution_provider: record.executionProvider,
-          total_processed_frames: record.totalProcessedFrames,
-          total_detections: record.totalDetections,
-          total_counted: record.totalCounted,
-          positive_direction_count: record.positiveDirectionCount,
-          negative_direction_count: record.negativeDirectionCount,
-          average_processing_fps: Number(record.averageProcessingFps.toFixed(2)),
-          average_pipeline_latency_ms: Number(
-            record.averagePipelineLatencyMs.toFixed(2),
-          ),
-          p95_pipeline_latency_ms: Number(record.p95PipelineLatencyMs.toFixed(2)),
-          estimated_dropped_frames: record.estimatedDroppedFrames,
-          average_road_occupancy_pct: record.averageRoadOccupancyPct,
-        };
-        void this.sessionsApi
-          .updateSession(record.backendSessionId, token, patch)
-          .then(() => {
-            this.backendReachable = true;
-            this.lastSyncedAtIso = new Date().toISOString();
-            record.persistenceStatus = 'saved';
-            this.emit();
-          })
-          .catch((err) => {
-            this.handleNetworkFailure(err);
-            this.emit();
-          });
+  private async syncSessionStats(
+    localId: string,
+    keepalive: boolean,
+  ): Promise<boolean> {
+    const record = this.sessionsById.get(localId);
+    if (!record || !record.backendSessionId) return false;
+    if (this.pendingDeletes.has(localId)) {
+      this.pendingStatsDirty.delete(localId);
+      return false;
+    }
+    const token = this.sessionTokens.get(localId);
+    if (!token) return false;
+
+    try {
+      await this.sessionsApi.updateSession(
+        record.backendSessionId,
+        token,
+        this.buildUpdatePayload(record),
+        keepalive,
+      );
+      this.pendingStatsDirty.delete(localId);
+      this.backendReachable = true;
+      this.consecutiveFailures = 0;
+      this.nextRetryAtMs = 0;
+      this.lastSyncedAtIso = new Date().toISOString();
+      this.lastError = null;
+      if (record.lifecycleState === 'BACKEND_ACTIVE') {
+        record.persistenceStatus = 'saved';
       }
+      record.lastError = null;
+      return true;
+    } catch (err) {
+      if (err instanceof ApiClientError && !err.retryable) {
+        this.pendingStatsDirty.delete(localId);
+        record.lastError = err.message;
+        record.persistenceStatus = 'error';
+        return false;
+      }
+      this.pendingStatsDirty.add(localId);
+      this.handleNetworkFailure(err);
+      return false;
     }
   }
 
@@ -482,6 +747,8 @@ export class SessionSyncManager {
   enqueueCountedEvents(events: readonly CountedVehicleEvent[]): void {
     if (events.length === 0 || !this.activeLocalSessionId) return;
     const localSessionId = this.activeLocalSessionId;
+    const record = this.sessionsById.get(localSessionId);
+    if (!record || this.pendingDeletes.has(localSessionId)) return;
 
     for (const ev of events) {
       const payload = toVehicleEventPayload(ev);
@@ -494,6 +761,14 @@ export class SessionSyncManager {
 
     this.emit();
 
+    if (
+      this.client.isConfigured &&
+      !record.backendSessionId &&
+      !this.sessionCreateInFlight.has(localSessionId)
+    ) {
+      void this.ensureBackendSessionCreated(localSessionId);
+    }
+
     if (this.eventQueue.length >= EVENT_BATCH_SIZE) {
       void this.flushPending();
     }
@@ -502,6 +777,10 @@ export class SessionSyncManager {
   /**
    * Completes the current active session (on reset, restart, source switch, detector
    * switch, or video end) so unrelated analytics are never mixed into one session.
+   *
+   * Coordinates with any in-flight backend creation promise, reconciles zero-frame
+   * sessions so no orphaned backend row remains, and keeps completion retryable if
+   * the network fails.
    */
   async completeActiveSession(
     finalStats?: SessionStatsSnapshot,
@@ -510,71 +789,148 @@ export class SessionSyncManager {
     const localId = this.activeLocalSessionId;
     if (!localId) return;
 
-    if (finalStats) {
-      this.updateActiveSessionStats(finalStats, false);
+    this.activeLocalSessionId = null;
+    await this.completeSessionById(localId, finalStats, options);
+  }
+
+  private async completeSessionById(
+    localId: string,
+    finalStats?: SessionStatsSnapshot,
+    options?: { keepalive?: boolean },
+  ): Promise<void> {
+    const existingCompletion = this.sessionCompleteInFlight.get(localId);
+    if (existingCompletion) {
+      await existingCompletion;
+      return;
     }
 
     const record = this.sessionsById.get(localId);
-    this.activeLocalSessionId = null;
-
     if (!record) {
       this.emit();
       return;
     }
-
-    // Discard zero-frame sessions that never processed a frame
-    if (record.totalProcessedFrames <= 0 && !record.backendSessionId) {
-      this.sessionsById.delete(localId);
-      const idx = this.sessionOrder.indexOf(localId);
-      if (idx >= 0) this.sessionOrder.splice(idx, 1);
-      this.sessionCreateInputs.delete(localId);
+    if (
+      record.lifecycleState === 'COMPLETED' ||
+      record.lifecycleState === 'CANCELLED' ||
+      record.lifecycleState === 'DELETED' ||
+      record.lifecycleState === 'DELETE_PENDING'
+    ) {
       this.emit();
       return;
     }
 
-    record.endedAtIso = new Date().toISOString();
+    if (finalStats) {
+      this.applyStatsToRecord(record, finalStats);
+    }
+
+    // Zero-frame session handling: never leave an orphaned backend row
+    if (!this.hasMeaningfulActivity(record)) {
+      if (record.backendSessionId || this.sessionCreateInFlight.has(localId)) {
+        await this.deleteSession(localId, { keepalive: options?.keepalive });
+        return;
+      }
+      record.lifecycleState = 'CANCELLED';
+      this.removeLocalSessionRecord(localId);
+      this.emit();
+      return;
+    }
+
+    record.endedAtIso ??= new Date().toISOString();
+
+    if (!this.client.isConfigured) {
+      record.lifecycleState = 'COMPLETED';
+      record.persistenceStatus = 'local';
+      this.emit();
+      return;
+    }
+
+    record.lifecycleState = 'COMPLETING';
+    record.persistenceStatus = 'pending';
+    this.pendingCompletions.add(localId);
+    this.pendingStatsDirty.delete(localId);
     this.emit();
 
-    // Flush queued events first, then mark completed on backend
-    await this.flushPending({ force: true, keepalive: options?.keepalive });
-
-    if (record.backendSessionId) {
-      const token = this.sessionTokens.get(localId);
-      if (token) {
-        try {
-          await this.sessionsApi.completeSession(
-            record.backendSessionId,
-            token,
-            {
-              execution_provider: record.executionProvider,
-              total_processed_frames: record.totalProcessedFrames,
-              total_detections: record.totalDetections,
-              total_counted: record.totalCounted,
-              positive_direction_count: record.positiveDirectionCount,
-              negative_direction_count: record.negativeDirectionCount,
-              average_processing_fps: Number(record.averageProcessingFps.toFixed(2)),
-              average_pipeline_latency_ms: Number(
-                record.averagePipelineLatencyMs.toFixed(2),
-              ),
-              p95_pipeline_latency_ms: Number(
-                record.p95PipelineLatencyMs.toFixed(2),
-              ),
-              estimated_dropped_frames: record.estimatedDroppedFrames,
-              average_road_occupancy_pct: record.averageRoadOccupancyPct,
-              ended_at: record.endedAtIso,
-            },
-            options?.keepalive ?? false,
-          );
-          record.persistenceStatus = 'saved';
-          this.backendReachable = true;
-          this.lastSyncedAtIso = new Date().toISOString();
-        } catch (err) {
-          this.handleNetworkFailure(err);
-          record.persistenceStatus = 'pending';
-        } finally {
-          this.emit();
-        }
+    const promise = (async () => {
+      try {
+        await this.flushPending({
+          force: true,
+          keepalive: options?.keepalive,
+        });
+      } finally {
+        this.sessionCompleteInFlight.delete(localId);
+        this.emit();
       }
+    })();
+
+    this.sessionCompleteInFlight.set(localId, promise);
+    await promise;
+  }
+
+  private async finalizeSessionOnBackend(
+    localId: string,
+    keepalive: boolean,
+  ): Promise<boolean> {
+    const record = this.sessionsById.get(localId);
+    if (!record) {
+      this.pendingCompletions.delete(localId);
+      return false;
+    }
+    if (this.pendingDeletes.has(localId)) {
+      this.pendingCompletions.delete(localId);
+      return false;
+    }
+
+    if (!record.backendSessionId) {
+      const created = await this.ensureBackendSessionCreated(localId, {
+        keepalive,
+      });
+      if (!created || !record.backendSessionId) {
+        return false;
+      }
+    }
+
+    const token = this.sessionTokens.get(localId);
+    if (!token) {
+      this.pendingCompletions.delete(localId);
+      return false;
+    }
+
+    try {
+      await this.sessionsApi.completeSession(
+        record.backendSessionId,
+        token,
+        this.buildCompletePayload(record),
+        keepalive,
+      );
+      this.pendingCompletions.delete(localId);
+      this.pendingStatsDirty.delete(localId);
+      if (this.activeLocalSessionId === localId) {
+        this.activeLocalSessionId = null;
+      }
+      record.lifecycleState = 'COMPLETED';
+      record.persistenceStatus = 'saved';
+      record.lastError = null;
+      this.backendReachable = true;
+      this.consecutiveFailures = 0;
+      this.nextRetryAtMs = 0;
+      this.lastSyncedAtIso = new Date().toISOString();
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      if (err instanceof ApiClientError && !err.retryable) {
+        this.pendingCompletions.delete(localId);
+        record.persistenceStatus = 'error';
+        record.lastError = err.message;
+        this.lastError = err.message;
+        return false;
+      }
+      // Retryable error: keep in pendingCompletions and do NOT falsely mark COMPLETED
+      this.handleNetworkFailure(err);
+      record.lifecycleState = 'COMPLETING';
+      record.persistenceStatus = 'pending';
+      record.lastError =
+        err instanceof Error ? err.message : 'Unable to finalize session.';
+      return false;
     }
   }
 
@@ -585,7 +941,10 @@ export class SessionSyncManager {
     record: ComparisonRunRecord,
     fallbackSessionInput?: StartSessionInput,
   ): void {
-    let targetLocalId = this.activeLocalSessionId ?? this.sessionOrder[0] ?? null;
+    let targetLocalId =
+      this.activeLocalSessionId ??
+      this.sessionOrder.find((id) => !this.pendingDeletes.has(id)) ??
+      null;
     if (!targetLocalId && fallbackSessionInput) {
       targetLocalId = this.ensureActiveSession(fallbackSessionInput);
     }
@@ -623,7 +982,10 @@ export class SessionSyncManager {
         await this.comparisonsApi.deleteRun(backendRunId, token);
         return;
       } catch (err) {
-        if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 403 || err.status === 404)
+        ) {
           continue;
         }
         return;
@@ -637,7 +999,12 @@ export class SessionSyncManager {
   async fetchSessionSummary(localId: string): Promise<SessionSummaryDto | null> {
     const record = this.sessionsById.get(localId);
     const token = this.sessionTokens.get(localId);
-    if (!record?.backendSessionId || !token || !this.client.isConfigured) {
+    if (
+      !record?.backendSessionId ||
+      !token ||
+      !this.client.isConfigured ||
+      this.pendingDeletes.has(localId)
+    ) {
       return null;
     }
     const summary = await this.sessionsApi.getSessionSummary(
@@ -652,30 +1019,17 @@ export class SessionSyncManager {
     return summary;
   }
 
-  /**
-   * Deletes a session locally and on the backend (with ownership Bearer token).
-   */
-  async deleteSession(localId: string): Promise<void> {
-    const record = this.sessionsById.get(localId);
-    const token = this.sessionTokens.get(localId);
-
-    if (record?.backendSessionId && token && this.client.isConfigured) {
-      try {
-        await this.sessionsApi.deleteSession(record.backendSessionId, token);
-      } catch (err) {
-        // Ignore 404 (already deleted) or offline failures when removing local history entry
-        if (err instanceof ApiClientError && err.status !== 404 && !err.retryable) {
-          throw err;
-        }
-      }
-    }
-
+  private removeLocalSessionRecord(localId: string): void {
     this.eventQueue = this.eventQueue.filter(
       (item) => item.localSessionId !== localId,
     );
     this.comparisonQueue = this.comparisonQueue.filter(
       (item) => item.localSessionId !== localId,
     );
+    this.pendingCompletions.delete(localId);
+    this.pendingStatsDirty.delete(localId);
+    this.pendingDeletes.delete(localId);
+    this.permanentCreateFailures.delete(localId);
     this.sessionsById.delete(localId);
     this.sessionTokens.delete(localId);
     this.sessionCreateInputs.delete(localId);
@@ -684,11 +1038,169 @@ export class SessionSyncManager {
     if (this.activeLocalSessionId === localId) {
       this.activeLocalSessionId = null;
     }
-    this.emit();
   }
 
   /**
-   * Manual retry/sync entry point resetting backoff and flushing all queued records.
+   * Safe session deletion with explicit ACTIVE -> DELETE_PENDING -> DELETED lifecycle.
+   *
+   * - Never claims a backend session is deleted until the server confirms (or returns 404).
+   * - On retryable offline/network/5xx errors, retains the local session entry in
+   *   DELETE_PENDING status and preserves the in-memory Bearer token so retry succeeds
+   *   when connectivity returns (within the current tab).
+   * - Clears local record, token, and queued events/comparisons immediately once confirmed.
+   */
+  async deleteSession(
+    localId: string,
+    options?: { keepalive?: boolean },
+  ): Promise<boolean> {
+    const existingDelete = this.sessionDeleteInFlight.get(localId);
+    if (existingDelete) {
+      return existingDelete;
+    }
+
+    const record = this.sessionsById.get(localId);
+    if (!record) return true;
+
+    if (this.activeLocalSessionId === localId) {
+      this.activeLocalSessionId = null;
+    }
+
+    // Drop unsent child events/comparisons for a session being deleted
+    this.eventQueue = this.eventQueue.filter(
+      (item) => item.localSessionId !== localId,
+    );
+    for (const item of this.comparisonQueue) {
+      if (item.localSessionId === localId) {
+        this.emitComparisonStatus(item.record.id, 'local');
+      }
+    }
+    this.comparisonQueue = this.comparisonQueue.filter(
+      (item) => item.localSessionId !== localId,
+    );
+    this.pendingCompletions.delete(localId);
+    this.pendingStatsDirty.delete(localId);
+
+    const hasInFlightCreate = this.sessionCreateInFlight.has(localId);
+    if (
+      !this.client.isConfigured ||
+      (!record.backendSessionId && !hasInFlightCreate)
+    ) {
+      record.lifecycleState = 'DELETED';
+      this.removeLocalSessionRecord(localId);
+      this.emit();
+      return true;
+    }
+
+    // If a previous permanent auth error already invalidated the token, allow user to dismiss locally
+    if (
+      record.backendSessionId &&
+      !this.sessionTokens.has(localId) &&
+      record.persistenceStatus === 'error'
+    ) {
+      record.lifecycleState = 'DELETED';
+      this.removeLocalSessionRecord(localId);
+      this.emit();
+      return true;
+    }
+
+    record.lifecycleState = 'DELETE_PENDING';
+    record.persistenceStatus = 'delete_pending';
+    this.pendingDeletes.add(localId);
+    this.emit();
+
+    const promise = (async (): Promise<boolean> => {
+      try {
+        return await this.executePendingDelete(
+          localId,
+          options?.keepalive ?? false,
+        );
+      } finally {
+        this.sessionDeleteInFlight.delete(localId);
+        this.emit();
+      }
+    })();
+
+    this.sessionDeleteInFlight.set(localId, promise);
+    return promise;
+  }
+
+  private async executePendingDelete(
+    localId: string,
+    keepalive: boolean,
+  ): Promise<boolean> {
+    const record = this.sessionsById.get(localId);
+    if (!record) {
+      this.pendingDeletes.delete(localId);
+      return true;
+    }
+
+    const inFlightCreate = this.sessionCreateInFlight.get(localId);
+    if (inFlightCreate) {
+      await inFlightCreate;
+    }
+
+    if (!record.backendSessionId) {
+      // Backend creation never succeeded — safe to remove locally without server call
+      record.lifecycleState = 'DELETED';
+      this.removeLocalSessionRecord(localId);
+      return true;
+    }
+
+    const token = this.sessionTokens.get(localId);
+    if (!token) {
+      this.pendingDeletes.delete(localId);
+      record.persistenceStatus = 'error';
+      record.lastError =
+        'Session authorization token is unavailable; cannot confirm server deletion.';
+      return false;
+    }
+
+    try {
+      await this.sessionsApi.deleteSession(
+        record.backendSessionId,
+        token,
+        keepalive,
+      );
+      record.lifecycleState = 'DELETED';
+      this.removeLocalSessionRecord(localId);
+      this.backendReachable = true;
+      this.consecutiveFailures = 0;
+      this.nextRetryAtMs = 0;
+      this.lastSyncedAtIso = new Date().toISOString();
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 404) {
+        // Already absent on backend -> confirmed deleted
+        record.lifecycleState = 'DELETED';
+        this.removeLocalSessionRecord(localId);
+        this.backendReachable = true;
+        return true;
+      }
+      if (err instanceof ApiClientError && !err.retryable) {
+        // Permanent 401/403/4xx: stop infinite retries and discard invalid token
+        this.pendingDeletes.delete(localId);
+        this.sessionTokens.delete(localId);
+        record.persistenceStatus = 'error';
+        record.lastError = err.message;
+        this.lastError = err.message;
+        return false;
+      }
+      // Retryable error: preserve record in DELETE_PENDING and retain token in memory
+      this.handleNetworkFailure(err);
+      record.lifecycleState = 'DELETE_PENDING';
+      record.persistenceStatus = 'delete_pending';
+      record.lastError =
+        err instanceof Error
+          ? err.message
+          : 'Deletion pending backend connectivity.';
+      return false;
+    }
+  }
+
+  /**
+   * Manual retry/sync entry point resetting backoff and flushing all pending lifecycle,
+   * event, comparison, completion, and deletion operations.
    */
   async retrySync(): Promise<void> {
     this.consecutiveFailures = 0;
@@ -700,154 +1212,284 @@ export class SessionSyncManager {
   }
 
   /**
-   * Flushes queued vehicle events and comparison runs with bounded retry & backoff.
+   * Unified synchronization pipeline covering:
+   * 1. Pending deletions (including zero-frame backend cleanups)
+   * 2. Pending backend session creations (even with zero events/comparisons)
+   * 3. Queued vehicle crossing events (idempotent batches)
+   * 4. Queued Comparison Lab runs (idempotent upserts)
+   * 5. Pending session stats updates (PATCH)
+   * 6. Pending session completions (POST /complete)
    */
   async flushPending(options?: {
     force?: boolean;
     keepalive?: boolean;
   }): Promise<void> {
-    if (!this.client.isConfigured || this.isFlushing) return;
+    if (!this.client.isConfigured) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.backendReachable = false;
       this.emit();
       return;
     }
 
-    const now = Date.now();
-    if (!options?.force) {
+    const force = options?.force ?? false;
+    const keepalive = options?.keepalive ?? false;
+
+    if (!force) {
       if (this.consecutiveFailures >= MAX_AUTO_RETRIES) return;
-      if (now < this.nextRetryAtMs) return;
+      if (Date.now() < this.nextRetryAtMs) return;
     }
 
-    if (this.eventQueue.length === 0 && this.comparisonQueue.length === 0) {
+    if (!this.hasPendingWork()) {
       return;
     }
+
+    if (this.activeFlushPromise) {
+      if (keepalive) {
+        this.currentFlushKeepalive = true;
+      }
+      this.rerunFlushRequested = true;
+      this.rerunFlushForce = this.rerunFlushForce || force;
+      this.rerunFlushKeepalive = this.rerunFlushKeepalive || keepalive;
+      await this.activeFlushPromise;
+      return;
+    }
+
+    this.activeFlushPromise = this.runFlushLoop(force, keepalive);
+    try {
+      await this.activeFlushPromise;
+    } finally {
+      this.activeFlushPromise = null;
+    }
+  }
+
+  private async runFlushLoop(
+    initialForce: boolean,
+    initialKeepalive: boolean,
+  ): Promise<void> {
+    let force = initialForce;
+    this.currentFlushKeepalive = initialKeepalive;
 
     this.isFlushing = true;
     this.emit();
 
     try {
-      // 1. Flush queued events grouped by localSessionId in batches <= 100
-      while (this.eventQueue.length > 0) {
-        const targetLocalId = this.eventQueue[0].localSessionId;
-        const session = this.sessionsById.get(targetLocalId);
-        if (!session) {
-          this.eventQueue = this.eventQueue.filter(
-            (e) => e.localSessionId !== targetLocalId,
-          );
-          continue;
-        }
+      let iterations = 0;
+      const maxIterations = 4;
+      do {
+        this.rerunFlushRequested = false;
+        this.rerunFlushForce = false;
+        this.rerunFlushKeepalive = false;
+        iterations += 1;
 
-        if (!session.backendSessionId) {
-          await this.ensureBackendSessionCreated(targetLocalId);
-        }
+        const failuresBefore = this.consecutiveFailures;
+        await this.executeFlushPass(force);
 
-        const backendId = session.backendSessionId;
-        const token = this.sessionTokens.get(targetLocalId);
-        if (!backendId || !token) {
+        if (
+          !this.backendReachable ||
+          this.consecutiveFailures > failuresBefore
+        ) {
           break;
         }
-
-        const batchItems: QueuedEventItem[] = [];
-        for (const item of this.eventQueue) {
-          if (item.localSessionId === targetLocalId) {
-            batchItems.push(item);
-            if (batchItems.length >= EVENT_BATCH_SIZE) break;
-          }
+        if (!this.rerunFlushRequested || iterations >= maxIterations) {
+          break;
         }
+        force = this.rerunFlushForce;
+        this.currentFlushKeepalive =
+          this.currentFlushKeepalive || this.rerunFlushKeepalive;
+        if (!force && this.consecutiveFailures >= MAX_AUTO_RETRIES) {
+          break;
+        }
+      } while (this.hasPendingWork());
+    } finally {
+      this.currentFlushKeepalive = false;
+      this.isFlushing = false;
+      this.emit();
+    }
+  }
 
-        try {
-          const res = await this.eventsApi.ingestBatch(
-            backendId,
-            token,
-            batchItems.map((b) => b.payload),
-            options?.keepalive ?? false,
-          );
-          const sentIds = new Set(
+  private async executeFlushPass(_force: boolean): Promise<void> {
+    // 1. Reconcile pending deletions first (including zero-frame backend cleanups)
+    for (const localId of Array.from(this.pendingDeletes)) {
+      if (this.sessionDeleteInFlight.has(localId)) {
+        await this.sessionDeleteInFlight.get(localId);
+        continue;
+      }
+      const ok = await this.executePendingDelete(
+        localId,
+        this.currentFlushKeepalive,
+      );
+      if (!ok && !this.backendReachable) {
+        return;
+      }
+    }
+
+    // 2. Ensure backend sessions exist for any active/completed sessions with meaningful work
+    //    (even when eventQueue and comparisonQueue are empty!)
+    for (const inFlight of Array.from(this.sessionCreateInFlight.values())) {
+      await inFlight;
+    }
+    for (const session of this.getSessionsNeedingCreation()) {
+      const ok = await this.ensureBackendSessionCreated(session.localId, {
+        keepalive: this.currentFlushKeepalive,
+      });
+      if (!ok && !this.backendReachable) {
+        return;
+      }
+    }
+
+    // 3. Flush queued vehicle crossing events grouped by localSessionId
+    while (this.eventQueue.length > 0) {
+      const targetLocalId = this.eventQueue[0].localSessionId;
+      const session = this.sessionsById.get(targetLocalId);
+      if (!session || this.pendingDeletes.has(targetLocalId)) {
+        this.eventQueue = this.eventQueue.filter(
+          (e) => e.localSessionId !== targetLocalId,
+        );
+        continue;
+      }
+
+      if (!session.backendSessionId) {
+        await this.ensureBackendSessionCreated(targetLocalId, {
+          keepalive: this.currentFlushKeepalive,
+        });
+      }
+
+      const backendId = session.backendSessionId;
+      const token = this.sessionTokens.get(targetLocalId);
+      if (!backendId || !token) {
+        break;
+      }
+
+      const batchItems: QueuedEventItem[] = [];
+      for (const item of this.eventQueue) {
+        if (item.localSessionId === targetLocalId) {
+          batchItems.push(item);
+          if (batchItems.length >= EVENT_BATCH_SIZE) break;
+        }
+      }
+
+      try {
+        const res = await this.eventsApi.ingestBatch(
+          backendId,
+          token,
+          batchItems.map((b) => b.payload),
+          this.currentFlushKeepalive,
+        );
+        const sentIds = new Set(
+          batchItems.map((b) => b.payload.client_event_id),
+        );
+        this.eventQueue = this.eventQueue.filter(
+          (item) =>
+            item.localSessionId !== targetLocalId ||
+            !sentIds.has(item.payload.client_event_id),
+        );
+        session.persistedEventCount += res.accepted;
+        if (session.lifecycleState === 'BACKEND_ACTIVE') {
+          session.persistenceStatus = 'saved';
+        }
+        this.backendReachable = true;
+        this.consecutiveFailures = 0;
+        this.nextRetryAtMs = 0;
+        this.lastSyncedAtIso = new Date().toISOString();
+        this.lastError = null;
+      } catch (err) {
+        if (err instanceof ApiClientError && !err.retryable) {
+          const failedIds = new Set(
             batchItems.map((b) => b.payload.client_event_id),
           );
           this.eventQueue = this.eventQueue.filter(
             (item) =>
               item.localSessionId !== targetLocalId ||
-              !sentIds.has(item.payload.client_event_id),
+              !failedIds.has(item.payload.client_event_id),
           );
-          session.persistedEventCount += res.accepted;
-          session.persistenceStatus = 'saved';
-          this.backendReachable = true;
-          this.consecutiveFailures = 0;
-          this.nextRetryAtMs = 0;
-          this.lastSyncedAtIso = new Date().toISOString();
-          this.lastError = null;
-        } catch (err) {
-          if (err instanceof ApiClientError && !err.retryable) {
-            // Permanent validation / 401 / 403 / 404 error: drop invalid batch instead of infinite retries
-            const failedIds = new Set(
-              batchItems.map((b) => b.payload.client_event_id),
-            );
-            this.eventQueue = this.eventQueue.filter(
-              (item) =>
-                item.localSessionId !== targetLocalId ||
-                !failedIds.has(item.payload.client_event_id),
-            );
-            this.lastError = err.message;
-            session.lastError = err.message;
-            session.persistenceStatus = 'error';
-            continue;
-          }
-          this.handleNetworkFailure(err);
-          break;
+          this.lastError = err.message;
+          session.lastError = err.message;
+          session.persistenceStatus = 'error';
+          continue;
         }
+        this.handleNetworkFailure(err);
+        return;
+      }
+    }
+
+    // 4. Flush queued Comparison Lab runs
+    const remainingComparisons: QueuedComparisonItem[] = [];
+    for (const item of this.comparisonQueue) {
+      const lid = item.localSessionId;
+      if (!lid) {
+        this.emitComparisonStatus(item.record.id, 'local');
+        continue;
+      }
+      const session = this.sessionsById.get(lid);
+      if (!session || this.pendingDeletes.has(lid)) {
+        this.emitComparisonStatus(item.record.id, 'local');
+        continue;
+      }
+      if (!session.backendSessionId) {
+        await this.ensureBackendSessionCreated(lid, {
+          keepalive: this.currentFlushKeepalive,
+        });
+      }
+      const backendId = session.backendSessionId;
+      const token = this.sessionTokens.get(lid);
+      if (!backendId || !token) {
+        remainingComparisons.push(item);
+        continue;
       }
 
-      // 2. Flush queued Comparison Lab runs
-      const remainingComparisons: QueuedComparisonItem[] = [];
-      for (const item of this.comparisonQueue) {
-        const lid = item.localSessionId;
-        if (!lid) {
-          this.emitComparisonStatus(item.record.id, 'local');
+      try {
+        const saved = await this.comparisonsApi.persistRun(
+          token,
+          toComparisonRunPayload(item.record, backendId),
+          this.currentFlushKeepalive,
+        );
+        this.emitComparisonStatus(item.record.id, 'saved', saved.id);
+        this.backendReachable = true;
+        this.consecutiveFailures = 0;
+        this.nextRetryAtMs = 0;
+        this.lastSyncedAtIso = new Date().toISOString();
+        this.lastError = null;
+      } catch (err) {
+        if (err instanceof ApiClientError && !err.retryable) {
+          this.emitComparisonStatus(item.record.id, 'error');
+          this.lastError = err.message;
           continue;
         }
-        const session = this.sessionsById.get(lid);
-        if (!session) {
-          this.emitComparisonStatus(item.record.id, 'local');
-          continue;
-        }
-        if (!session.backendSessionId) {
-          await this.ensureBackendSessionCreated(lid);
-        }
-        const backendId = session.backendSessionId;
-        const token = this.sessionTokens.get(lid);
-        if (!backendId || !token) {
-          remainingComparisons.push(item);
-          continue;
-        }
-
-        try {
-          const saved = await this.comparisonsApi.persistRun(
-            token,
-            toComparisonRunPayload(item.record, backendId),
-          );
-          this.emitComparisonStatus(item.record.id, 'saved', saved.id);
-          this.backendReachable = true;
-          this.consecutiveFailures = 0;
-          this.nextRetryAtMs = 0;
-          this.lastSyncedAtIso = new Date().toISOString();
-          this.lastError = null;
-        } catch (err) {
-          if (err instanceof ApiClientError && !err.retryable) {
-            this.emitComparisonStatus(item.record.id, 'error');
-            this.lastError = err.message;
-            continue;
-          }
-          item.attempts += 1;
-          this.handleNetworkFailure(err);
-          remainingComparisons.push(item);
-        }
+        item.attempts += 1;
+        this.handleNetworkFailure(err);
+        remainingComparisons.push(item);
       }
-      this.comparisonQueue = remainingComparisons;
-    } finally {
-      this.isFlushing = false;
-      this.emit();
+    }
+    this.comparisonQueue = remainingComparisons;
+
+    // 5. Flush pending session stats PATCH updates (for active sessions not yet completing)
+    for (const localId of Array.from(this.pendingStatsDirty)) {
+      if (this.pendingCompletions.has(localId) || this.pendingDeletes.has(localId)) {
+        this.pendingStatsDirty.delete(localId);
+        continue;
+      }
+      const ok = await this.syncSessionStats(
+        localId,
+        this.currentFlushKeepalive,
+      );
+      if (!ok && !this.backendReachable) {
+        return;
+      }
+    }
+
+    // 6. Finalize pending session completions (POST /complete)
+    for (const localId of Array.from(this.pendingCompletions)) {
+      // Only finalize once all queued events for this session have been flushed
+      if (this.hasQueuedEventsForSession(localId)) {
+        continue;
+      }
+      const ok = await this.finalizeSessionOnBackend(
+        localId,
+        this.currentFlushKeepalive,
+      );
+      if (!ok && !this.backendReachable) {
+        return;
+      }
     }
   }
 
@@ -873,14 +1515,56 @@ export class SessionSyncManager {
   }
 
   /**
-   * Best-effort page-unload flush using fetch keepalive. Does NOT guarantee delivery
-   * across browser crashes or hard network drops.
+   * Unified best-effort synchronization triggered on pagehide/unload.
+   *
+   * Attempts (with fetch keepalive) to reconcile:
+   * - in-flight or pending session creation
+   * - queued vehicle events
+   * - queued Comparison Lab runs
+   * - final active session statistics
+   * - active session completion (or zero-frame cleanup)
+   * - pending session deletions
+   *
+   * Browser limitation: page unload network delivery is strictly best-effort and
+   * cannot be guaranteed if the browser terminates the process or drops keepalive
+   * requests. Unconfirmed work is NEVER falsely marked completed or cleared, so
+   * if the page remains active (e.g., bfcache restore) foreground retries resume safely.
    */
-  flushBestEffortOnUnload(): void {
-    if (!this.client.isConfigured) return;
-    if (this.eventQueue.length > 0) {
-      void this.flushPending({ force: true, keepalive: true });
+  flushBestEffortOnUnload(finalStats?: SessionStatsSnapshot): Promise<void> {
+    if (!this.client.isConfigured) return Promise.resolve();
+
+    const activeId = this.activeLocalSessionId;
+    if (activeId) {
+      const record = this.sessionsById.get(activeId);
+      if (record && !this.pendingDeletes.has(activeId)) {
+        if (finalStats) {
+          this.applyStatsToRecord(record, finalStats);
+        }
+
+        if (this.hasMeaningfulActivity(record)) {
+          record.endedAtIso ??= new Date().toISOString();
+          record.lifecycleState = 'COMPLETING';
+          record.persistenceStatus = 'pending';
+          this.pendingCompletions.add(activeId);
+          this.pendingStatsDirty.add(activeId);
+          this.emit();
+        } else if (
+          record.backendSessionId ||
+          this.sessionCreateInFlight.has(activeId)
+        ) {
+          this.pendingDeletes.add(activeId);
+          record.lifecycleState = 'DELETE_PENDING';
+          record.persistenceStatus = 'delete_pending';
+          this.emit();
+        }
+      }
     }
+
+    if (!this.hasPendingWork()) {
+      return Promise.resolve();
+    }
+
+    return this.flushPending({ force: true, keepalive: true });
   }
 
   dispose(): void {

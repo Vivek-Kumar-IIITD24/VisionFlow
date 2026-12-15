@@ -96,11 +96,13 @@ export class ComparisonApiService {
   persistRun(
     token: string,
     payload: ComparisonRunCreatePayload,
+    keepalive = false,
   ): Promise<BackendComparisonRunDto> {
     return this.client.request<BackendComparisonRunDto>('/api/v1/comparison-runs', {
       method: 'POST',
       token,
       body: payload,
+      keepalive,
     });
   }
 

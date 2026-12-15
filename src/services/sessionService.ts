@@ -98,10 +98,14 @@ export interface SessionSummaryDto {
 export class SessionApiService {
   constructor(private readonly client: VisionFlowApiClient) {}
 
-  createSession(payload: SessionCreatePayload): Promise<SessionCreateResponseDto> {
+  createSession(
+    payload: SessionCreatePayload,
+    keepalive = false,
+  ): Promise<SessionCreateResponseDto> {
     return this.client.request<SessionCreateResponseDto>('/api/v1/sessions', {
       method: 'POST',
       body: payload,
+      keepalive,
     });
   }
 
@@ -116,11 +120,13 @@ export class SessionApiService {
     sessionId: string,
     token: string,
     payload: SessionUpdatePayload,
+    keepalive = false,
   ): Promise<BackendSessionDto> {
     return this.client.request<BackendSessionDto>(`/api/v1/sessions/${sessionId}`, {
       method: 'PATCH',
       token,
       body: payload,
+      keepalive,
     });
   }
 
@@ -141,10 +147,15 @@ export class SessionApiService {
     );
   }
 
-  deleteSession(sessionId: string, token: string): Promise<void> {
+  deleteSession(
+    sessionId: string,
+    token: string,
+    keepalive = false,
+  ): Promise<void> {
     return this.client.request<void>(`/api/v1/sessions/${sessionId}`, {
       method: 'DELETE',
       token,
+      keepalive,
     });
   }
 
