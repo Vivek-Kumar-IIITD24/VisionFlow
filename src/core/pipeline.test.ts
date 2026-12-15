@@ -5,6 +5,7 @@ import { analyzeScene, computeMeanBrightness } from './sceneAnalyzer';
 import { EuclideanDistTracker, VehicleCounter } from './tracker';
 import { BackgroundSubtractorDetector } from './detector';
 import { MotionDensityEstimator } from './densityEstimator';
+import { classifyCameraError, stopMediaStream } from './webcamState';
 
 function makeSolidRgba(width: number, height: number, r: number, g: number, b: number): Uint8ClampedArray {
   const buf = new Uint8ClampedArray(width * height * 4);
@@ -193,3 +194,45 @@ test('MotionDensityEstimator returns 0 for static frames and positive rolling me
   assert.ok(lastAvg > 0);
   assert.equal(lastLen, 10);
 });
+
+test('classifyCameraError maps NotAllowedError to denied with friendly uploaded-video fallback copy', () => {
+  const deniedErr = Object.assign(new Error('Permission dismissed'), {
+    name: 'NotAllowedError',
+  });
+  const denied = classifyCameraError(deniedErr);
+  assert.equal(denied.status, 'denied');
+  assert.match(denied.title, /denied/i);
+  assert.match(denied.message, /uploaded video/i);
+
+  const notFound = classifyCameraError(
+    Object.assign(new Error('Requested device not found'), {
+      name: 'NotFoundError',
+    }),
+  );
+  assert.equal(notFound.status, 'error');
+  assert.match(notFound.title, /no camera/i);
+});
+
+test('stopMediaStream stops every track and clears onended handlers safely', () => {
+  let stopCalls = 0;
+  const trackA = {
+    onended: () => {},
+    stop: () => {
+      stopCalls += 1;
+    },
+  };
+  const trackB = {
+    onended: () => {},
+    stop: () => {
+      stopCalls += 1;
+    },
+  };
+
+  const count = stopMediaStream({ getTracks: () => [trackA, trackB] });
+  assert.equal(count, 2);
+  assert.equal(stopCalls, 2);
+  assert.equal(trackA.onended, null);
+  assert.equal(trackB.onended, null);
+  assert.equal(stopMediaStream(null), 0);
+});
+

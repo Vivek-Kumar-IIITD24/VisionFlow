@@ -25,31 +25,34 @@ import {
   HighwayTrafficSimulator,
   type SyntheticScenario,
 } from './core/trafficSimulator';
+import {
+  classifyCameraError,
+  stopMediaStream,
+  type WebcamErrorInfo,
+  type WebcamStatus,
+} from './core/webcamState';
 import { drawVisionOverlays, type OverlayOptions } from './utils/uiDraw';
 import { TopBar, type InspectorTab } from './components/TopBar';
 import { MetricsBar } from './components/MetricsBar';
 import { PipelineControls } from './components/PipelineControls';
 import { InspectorSidebar } from './components/InspectorSidebar';
+import { ViewportPromptOverlay } from './components/ViewportPromptOverlay';
 
 const FRAME_INTERVAL_MS = 33; // ~30 FPS matching standard OpenCV cv2.waitKey(30)
 
 export function App() {
-  // Core UI state
-  const [appState, setAppState] = useState<AppState>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autostart') === '1') return AppState.Running;
-    }
-    return AppState.Ready;
-  });
+  // Core UI state — Uploaded Video is the default input; camera is never requested automatically
+  const [appState, setAppState] = useState<AppState>(AppState.Ready);
 
-  const [sourceId, setSourceId] = useState<VideoSourceId>('night_highway');
+  const [sourceId, setSourceId] = useState<VideoSourceId>('upload');
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [webcamStatus, setWebcamStatus] = useState<WebcamStatus>('idle');
+  const [webcamError, setWebcamError] = useState<WebcamErrorInfo | null>(null);
 
   const [modeOverride, setModeOverride] = useState<SceneModeOverride>('AUTO');
   const [detectedMode, setDetectedMode] = useState<SceneMode>('NIGHT');
-  const [brightness, setBrightness] = useState<number>(24.0);
+  const [brightness, setBrightness] = useState<number>(0);
   const [settings, setSettings] = useState<SceneSettings>({ ...NIGHT_SETTINGS });
 
   const [vehicleCount, setVehicleCount] = useState<number>(0);
@@ -105,6 +108,7 @@ export function App() {
   }>({ mask: null, width: 0, height: 0 });
   const lastDensityRef = useRef<number>(0);
   const hasAutoConfiguredRef = useRef<boolean>(false);
+  const webcamRequestIdRef = useRef<number>(0);
 
   // Keep refs synced with latest React state
   useEffect(() => {
@@ -123,14 +127,33 @@ export function App() {
     overlaysRef.current = overlays;
   }, [overlays]);
 
-  const stopWebcam = useCallback(() => {
-    if (webcamStreamRef.current) {
-      for (const track of webcamStreamRef.current.getTracks()) {
-        track.stop();
+  const clearDisplayCanvas = useCallback(() => {
+    const display = displayCanvasRef.current;
+    if (display) {
+      const ctx = display.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#070B12';
+        ctx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
       }
+    }
+    const src = sourceCanvasRef.current;
+    if (src) {
+      const ctx = src.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#070B12';
+        ctx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
+      }
+    }
+  }, []);
+
+  const stopWebcam = useCallback(() => {
+    webcamRequestIdRef.current += 1;
+    if (webcamStreamRef.current) {
+      stopMediaStream(webcamStreamRef.current);
       webcamStreamRef.current = null;
     }
-    if (videoElementRef.current && sourceIdRef.current === 'webcam') {
+    if (videoElementRef.current && videoElementRef.current.srcObject) {
+      videoElementRef.current.pause();
       videoElementRef.current.srcObject = null;
     }
   }, []);
@@ -388,15 +411,27 @@ export function App() {
         paintDisplayCanvas();
       } else if (curSource === 'upload' && videoElementRef.current) {
         videoElementRef.current.pause();
-        videoElementRef.current.currentTime = 0;
+        if (uploadedUrlRef.current) {
+          if (videoElementRef.current.src !== uploadedUrlRef.current) {
+            videoElementRef.current.srcObject = null;
+            videoElementRef.current.src = uploadedUrlRef.current;
+            videoElementRef.current.load();
+          } else {
+            videoElementRef.current.currentTime = 0;
+          }
+        } else {
+          clearDisplayCanvas();
+        }
+      } else {
+        clearDisplayCanvas();
       }
     },
-    [captureSourceFrame, paintDisplayCanvas],
+    [captureSourceFrame, clearDisplayCanvas, paintDisplayCanvas],
   );
 
-  // Initial mount: prime Night Highway first frame
+  // Initial mount: stay in Uploaded Video default mode without touching camera permissions
   useEffect(() => {
-    resetPipelineState(appStateRef.current, true);
+    clearDisplayCanvas();
     return () => {
       stopWebcam();
       if (uploadedUrlRef.current) {
@@ -409,9 +444,17 @@ export function App() {
   // Re-paint static frame immediately when overlays or settings change while paused/ready
   useEffect(() => {
     if (appState !== AppState.Running) {
-      paintDisplayCanvas();
+      if (
+        sourceId === 'night_highway' ||
+        sourceId === 'day_highway' ||
+        sourceId === 'rush_hour' ||
+        (sourceId === 'upload' && Boolean(uploadedFileName)) ||
+        (sourceId === 'webcam' && webcamStatus === 'active')
+      ) {
+        paintDisplayCanvas();
+      }
     }
-  }, [overlays, settings, appState, paintDisplayCanvas]);
+  }, [overlays, settings, appState, sourceId, uploadedFileName, webcamStatus, paintDisplayCanvas]);
 
   // Main requestAnimationFrame processing loop (throttled to ~30fps)
   useEffect(() => {
@@ -474,10 +517,13 @@ export function App() {
     resetPipelineState(AppState.Ready, true);
   };
 
-  const handleSelectSource = async (nextSource: VideoSourceId) => {
+  const handleSelectSource = (nextSource: VideoSourceId) => {
     setStreamError(null);
+    // Always stop and release camera tracks whenever leaving webcam mode
     if (sourceIdRef.current === 'webcam' && nextSource !== 'webcam') {
       stopWebcam();
+      setWebcamStatus('idle');
+      setWebcamError(null);
     }
 
     sourceIdRef.current = nextSource;
@@ -493,36 +539,108 @@ export function App() {
       return;
     }
 
-    if (nextSource === 'webcam') {
+    if (nextSource === 'upload') {
       resetPipelineState(AppState.Ready, true);
-      try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error('Webcam access is unavailable in this browser.');
-        }
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false,
-        });
-        webcamStreamRef.current = stream;
-        if (videoElementRef.current) {
-          videoElementRef.current.srcObject = stream;
-          await videoElementRef.current.play();
-        }
-        setAppState(AppState.Running);
-      } catch (err) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : 'Unable to access camera stream.';
-        setStreamError(message);
-        setAppState(AppState.Ready);
-      }
+      return;
     }
+
+    if (nextSource === 'webcam') {
+      // Never request camera permission automatically — wait for explicit "Enable Webcam" click
+      stopWebcam();
+      setWebcamStatus('idle');
+      setWebcamError(null);
+      resetPipelineState(AppState.Ready, true);
+    }
+  };
+
+  /**
+   * Explicitly requests camera permission ONLY when the user clicks "Enable Webcam".
+   */
+  const handleEnableWebcam = async () => {
+    setStreamError(null);
+    setWebcamError(null);
+    stopWebcam();
+
+    const requestId = ++webcamRequestIdRef.current;
+    sourceIdRef.current = 'webcam';
+    setSourceId('webcam');
+    setWebcamStatus('requesting');
+    resetPipelineState(AppState.Ready, true);
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Webcam access is unavailable in this browser.');
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+
+      // If the user cancelled or switched modes while permission dialog was open,
+      // immediately release the acquired camera tracks.
+      if (
+        requestId !== webcamRequestIdRef.current ||
+        sourceIdRef.current !== 'webcam'
+      ) {
+        stopMediaStream(stream);
+        return;
+      }
+
+      webcamStreamRef.current = stream;
+
+      for (const track of stream.getTracks()) {
+        track.onended = () => {
+          if (webcamStreamRef.current === stream) {
+            stopWebcam();
+            setWebcamStatus('idle');
+            resetPipelineState(AppState.Ready, true);
+          }
+        };
+      }
+
+      if (videoElementRef.current) {
+        videoElementRef.current.src = '';
+        videoElementRef.current.srcObject = stream;
+        await videoElementRef.current.play();
+      }
+
+      setWebcamStatus('active');
+      setAppState(AppState.Running);
+      appStateRef.current = AppState.Running;
+    } catch (err) {
+      if (requestId !== webcamRequestIdRef.current) {
+        return;
+      }
+      const info = classifyCameraError(err);
+      setWebcamError(info);
+      setWebcamStatus(info.status);
+      setAppState(AppState.Ready);
+      appStateRef.current = AppState.Ready;
+    }
+  };
+
+  /**
+   * Stops the active webcam stream and releases hardware camera tracks cleanly.
+   */
+  const handleStopWebcam = (exitToUpload = false) => {
+    stopWebcam();
+    setWebcamStatus('idle');
+    setWebcamError(null);
+    setStreamError(null);
+
+    if (exitToUpload) {
+      sourceIdRef.current = 'upload';
+      setSourceId('upload');
+    }
+    resetPipelineState(AppState.Ready, true);
   };
 
   const handleUploadFile = (file: File) => {
     setStreamError(null);
     stopWebcam();
+    setWebcamStatus('idle');
+    setWebcamError(null);
     if (uploadedUrlRef.current) {
       URL.revokeObjectURL(uploadedUrlRef.current);
     }
@@ -653,7 +771,12 @@ export function App() {
                 height={PROCESS_HEIGHT}
                 data-testid="vision-canvas"
                 aria-label="VisionFlow traffic detection and tracking viewport"
-                className="block aspect-video w-full h-auto bg-[#070B12]"
+                className={`${
+                  (sourceId === 'upload' && !uploadedFileName) ||
+                  (sourceId === 'webcam' && webcamStatus !== 'active')
+                    ? 'hidden sm:block'
+                    : 'block'
+                } aspect-video w-full h-auto bg-[#070B12]`}
               />
 
               {/* Hidden HTML5 video source element for uploaded files & webcam */}
@@ -678,7 +801,19 @@ export function App() {
                 className="hidden"
               />
 
-              {/* Error banner when webcam or file load fails */}
+              {/* Uploaded Video default dropzone & explicit opt-in Webcam prompt */}
+              <ViewportPromptOverlay
+                sourceId={sourceId}
+                hasUploadedVideo={Boolean(uploadedFileName)}
+                webcamStatus={webcamStatus}
+                webcamError={webcamError}
+                onUploadFile={handleUploadFile}
+                onSelectSource={handleSelectSource}
+                onEnableWebcam={handleEnableWebcam}
+                onCancelWebcam={() => handleStopWebcam(true)}
+              />
+
+              {/* Error banner when an uploaded video file fails to decode */}
               {streamError && (
                 <div
                   role="alert"
@@ -690,7 +825,7 @@ export function App() {
                     onClick={() => handleSelectSource('night_highway')}
                     className="whitespace-nowrap shrink-0 rounded-md bg-red-500/20 px-3 py-1 text-xs font-semibold text-red-100 hover:bg-red-500/30"
                   >
-                    Use Night Highway
+                    Try Night Sample
                   </button>
                 </div>
               )}
@@ -700,10 +835,12 @@ export function App() {
               appState={appState}
               sourceId={sourceId}
               uploadedFileName={uploadedFileName}
+              webcamStatus={webcamStatus}
               overlays={overlays}
               onToggleRun={handleToggleRun}
               onStepFrame={handleStepFrame}
               onReset={handleReset}
+              onStopWebcam={() => handleStopWebcam(false)}
               onSelectSource={handleSelectSource}
               onToggleOverlay={handleToggleOverlay}
             />
