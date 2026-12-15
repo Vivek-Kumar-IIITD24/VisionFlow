@@ -7,6 +7,7 @@ import {
   Sun,
   Activity,
   ShieldAlert,
+  AlertTriangle,
 } from 'lucide-react';
 import type { VideoSourceId } from '../core/config';
 import type { WebcamErrorInfo, WebcamStatus } from '../core/webcamState';
@@ -14,6 +15,7 @@ import type { WebcamErrorInfo, WebcamStatus } from '../core/webcamState';
 interface ViewportPromptOverlayProps {
   sourceId: VideoSourceId;
   hasUploadedVideo: boolean;
+  uploadError: string | null;
   webcamStatus: WebcamStatus;
   webcamError: WebcamErrorInfo | null;
   onUploadFile: (file: File) => void;
@@ -25,6 +27,7 @@ interface ViewportPromptOverlayProps {
 export const ViewportPromptOverlay: React.FC<ViewportPromptOverlayProps> = ({
   sourceId,
   hasUploadedVideo,
+  uploadError,
   webcamStatus,
   webcamError,
   onUploadFile,
@@ -54,7 +57,7 @@ export const ViewportPromptOverlay: React.FC<ViewportPromptOverlayProps> = ({
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type.startsWith('video/')) {
+    if (file) {
       onUploadFile(file);
     }
   };
@@ -78,7 +81,7 @@ export const ViewportPromptOverlay: React.FC<ViewportPromptOverlayProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="video/mp4,video/webm,video/quicktime,video/*"
+          accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v,.ogg,.mkv,video/*"
           onChange={handleFilePick}
           className="hidden"
           aria-label="Choose a traffic video file"
@@ -92,10 +95,21 @@ export const ViewportPromptOverlay: React.FC<ViewportPromptOverlayProps> = ({
           Upload a traffic video to analyze
         </h1>
         <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400 sm:text-sm">
-          Drop an MP4, WebM, or MOV file here to run real-time detection,
-          Euclidean tracking, and optical-flow density. Camera access is
-          optional and never requested on load.
+          Drop an MP4, WebM, or MOV file here to run adaptive background
+          subtraction, Hungarian multi-object tracking, and ROI occupancy
+          analysis. Camera access is optional and never requested on load.
         </p>
+
+        {uploadError && (
+          <div
+            role="alert"
+            data-testid="upload-error"
+            className="mt-3 flex max-w-md items-start gap-2 rounded-lg border border-red-500/40 bg-red-950/70 px-3.5 py-2.5 text-left text-xs text-red-100"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" aria-hidden="true" />
+            <span>{uploadError}</span>
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5 sm:mt-5 sm:gap-3">
           <button

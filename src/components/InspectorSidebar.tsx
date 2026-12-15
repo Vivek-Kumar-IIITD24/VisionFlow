@@ -5,7 +5,8 @@ import type {
   SceneModeOverride,
   SceneSettings,
 } from '../core/config';
-import type { CountedVehicleEvent } from '../core/tracker';
+import type { CountedVehicleEvent, CrossingDirectionLabel } from '../core/tracker';
+import type { PerfSnapshot } from '../core/perfMonitor';
 import type { InspectorTab } from './TopBar';
 
 interface InspectorSidebarProps {
@@ -23,6 +24,20 @@ interface InspectorSidebarProps {
   events: CountedVehicleEvent[];
   onClearEvents: () => void;
   onExportCsv: () => void;
+  perf: PerfSnapshot;
+}
+
+function formatDirection(dir: CrossingDirectionLabel): string {
+  switch (dir) {
+    case 'down':
+      return '↓ down';
+    case 'up':
+      return '↑ up';
+    case 'right':
+      return '→ right';
+    case 'left':
+      return '← left';
+  }
 }
 
 export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
@@ -37,7 +52,10 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   events,
   onClearEvents,
   onExportCsv,
+  perf,
 }) => {
+  const isHorizontal = settings.lineOrientation === 'horizontal';
+
   return (
     <aside
       id="inspector"
@@ -81,7 +99,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
       {activeTab === 'parameters' ? (
         <div role="tabpanel" className="flex flex-1 flex-col divide-y divide-slate-800/80">
           {/* Scene Mode Override */}
-          <div className="p-4">
+          <div className="p-3.5">
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-100">
                 Scene Profile
@@ -90,13 +108,10 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 Detected: {detectedMode}
               </span>
             </div>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Auto selects Day when mean brightness exceeds 60, otherwise Night.
-            </p>
             <div
               role="group"
               aria-label="Scene mode selection"
-              className="mt-2.5 grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-[#0B0F17] p-1"
+              className="mt-2 grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-[#0B0F17] p-1"
             >
               {(['AUTO', 'DAY', 'NIGHT'] as const).map((option) => {
                 const active = modeOverride === option;
@@ -106,7 +121,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                     type="button"
                     aria-pressed={active}
                     onClick={() => onChangeModeOverride(option)}
-                    className={`min-h-[32px] rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                    className={`min-h-[30px] rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
                       active
                         ? 'bg-slate-800 text-slate-50'
                         : 'text-slate-400 hover:text-slate-200'
@@ -124,31 +139,57 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
           </div>
 
           {/* Geometry Controls: Counting Line & ROI */}
-          <div className="space-y-3 p-4">
-            <h2 className="text-sm font-semibold text-slate-100">
-              Detection Geometry
-            </h2>
+          <div className="space-y-2.5 p-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-100">
+                Detection Geometry
+              </h2>
+              <div
+                role="group"
+                aria-label="Counting line orientation"
+                className="inline-flex rounded-md border border-slate-800 bg-[#0B0F17] p-0.5"
+              >
+                {(['horizontal', 'vertical'] as const).map((orient) => {
+                  const active = settings.lineOrientation === orient;
+                  return (
+                    <button
+                      key={orient}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onUpdateSetting('lineOrientation', orient)}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                        active
+                          ? 'bg-slate-800 text-slate-50'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {orient === 'horizontal' ? 'Horizontal' : 'Vertical'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div>
               <div className="flex items-center justify-between text-xs">
-                <label htmlFor="slider-line-y" className="text-slate-300">
-                  Counting Line Y
+                <label htmlFor="slider-line-pos" className="text-slate-300">
+                  {isHorizontal ? 'Counting Line Y' : 'Counting Line X'}
                 </label>
                 <span className="font-mono text-slate-200 tabular-nums">
                   {Math.round(settings.lineRatio * 100)}%
                 </span>
               </div>
               <input
-                id="slider-line-y"
+                id="slider-line-pos"
                 type="range"
-                min={25}
+                min={20}
                 max={85}
                 step={1}
                 value={Math.round(settings.lineRatio * 100)}
                 onChange={(e) =>
                   onUpdateSetting('lineRatio', Number(e.target.value) / 100)
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
 
@@ -171,7 +212,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 onChange={(e) =>
                   onUpdateSetting('roiStart', Number(e.target.value) / 100)
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
 
@@ -194,21 +235,37 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 onChange={(e) =>
                   onUpdateSetting('roiEnd', Number(e.target.value) / 100)
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
           </div>
 
-          {/* MOG2 & Tracker Parameters */}
-          <div className="space-y-3 p-4">
-            <h2 className="text-sm font-semibold text-slate-100">
-              Segmentation & Tracking
-            </h2>
+          {/* Adaptive Single-Gaussian & Hungarian Tracker Parameters */}
+          <div className="space-y-2.5 p-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-100">
+                Segmentation & Tracking
+              </h2>
+              <button
+                type="button"
+                aria-pressed={settings.detectShadows}
+                onClick={() =>
+                  onUpdateSetting('detectShadows', !settings.detectShadows)
+                }
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                  settings.detectShadows
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-700 bg-[#0B0F17] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Shadows: {settings.detectShadows ? 'Suppress' : 'Off'}
+              </button>
+            </div>
 
             <div>
               <div className="flex items-center justify-between text-xs">
                 <label htmlFor="slider-var-thresh" className="text-slate-300">
-                  Variance Threshold
+                  Gaussian Threshold
                 </label>
                 <span className="font-mono text-slate-200 tabular-nums">
                   {settings.varThreshold}
@@ -224,7 +281,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 onChange={(e) =>
                   onUpdateSetting('varThreshold', Number(e.target.value))
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
 
@@ -250,14 +307,14 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                     Number(e.target.value) / 10000,
                   )
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
 
             <div>
               <div className="flex items-center justify-between text-xs">
                 <label htmlFor="slider-track-dist" className="text-slate-300">
-                  Euclidean Match Radius
+                  Max Match Distance
                 </label>
                 <span className="font-mono text-slate-200 tabular-nums">
                   {settings.maxTrackDistance} px
@@ -273,18 +330,70 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 onChange={(e) =>
                   onUpdateSetting('maxTrackDistance', Number(e.target.value))
                 }
-                className="mt-1.5 w-full cursor-pointer"
+                className="mt-1 w-full cursor-pointer"
               />
             </div>
 
             <button
               type="button"
               onClick={onResetDefaults}
-              className="mt-1 inline-flex min-h-[36px] w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              className="inline-flex min-h-[34px] w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-emerald-400"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Restore {settings.mode === 'DAY' ? 'Day' : 'Night'} Defaults</span>
             </button>
+          </div>
+
+          {/* Measured Pipeline Performance Readout */}
+          <div className="p-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                Measured Throughput
+              </h2>
+              <span className="font-mono text-[11px] text-slate-500">
+                Budget {perf.budgetMs} ms
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-4 gap-1.5 rounded-lg border border-slate-800 bg-[#0B0F17] p-2 text-center font-mono tabular-nums">
+              <div>
+                <p className="text-[10px] text-slate-500">Proc FPS</p>
+                <p
+                  data-testid="perf-fps"
+                  className="mt-0.5 text-xs font-semibold text-emerald-400"
+                >
+                  {perf.processingFps.toFixed(1)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500">Avg ms</p>
+                <p
+                  data-testid="perf-avg-ms"
+                  className="mt-0.5 text-xs font-semibold text-slate-200"
+                >
+                  {perf.avgProcessingMs.toFixed(1)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500">p95 ms</p>
+                <p
+                  data-testid="perf-p95-ms"
+                  className="mt-0.5 text-xs font-semibold text-sky-300"
+                >
+                  {perf.p95ProcessingMs.toFixed(1)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500">Drops</p>
+                <p
+                  data-testid="perf-drops"
+                  className={`mt-0.5 text-xs font-semibold ${
+                    perf.droppedFrames > 0 ? 'text-amber-300' : 'text-slate-300'
+                  }`}
+                >
+                  {perf.droppedFrames}
+                </p>
+              </div>
+            </div>
           </div>
         </div>
       ) : (
@@ -292,7 +401,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
           {/* Log toolbar */}
           <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
             <span className="text-xs text-slate-400">
-              Counted vehicle crossings
+              Directional line-crossing events
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -324,20 +433,20 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 No vehicles counted yet
               </p>
               <p className="mt-1.5 max-w-[240px] text-xs leading-relaxed text-slate-400">
-                Start the pipeline to track vehicles inside the ROI and record
-                each crossing across the counting line.
+                Start the pipeline to track confirmed vehicles and record each
+                directional crossing across the counting line.
               </p>
             </div>
           ) : (
-            <div className="max-h-[470px] overflow-y-auto">
+            <div className="max-h-[510px] overflow-y-auto">
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 bg-[#0D131F] text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">ID</th>
-                    <th className="px-3 py-2.5 font-medium">Mode</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Frame</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Life</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Time</th>
+                    <th className="px-3.5 py-2.5 font-medium">ID</th>
+                    <th className="px-2.5 py-2.5 font-medium">Dir</th>
+                    <th className="px-2.5 py-2.5 text-right font-medium">Frame</th>
+                    <th className="px-2.5 py-2.5 text-right font-medium">Hits</th>
+                    <th className="px-3.5 py-2.5 text-right font-medium">Time</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
@@ -346,17 +455,19 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                       key={`${ev.id}-${ev.frame}`}
                       className="hover:bg-slate-800/40 transition-colors"
                     >
-                      <td className="px-4 py-2.5 font-semibold text-emerald-400">
+                      <td className="px-3.5 py-2.5 font-semibold text-emerald-400">
                         #{ev.id}
                       </td>
-                      <td className="px-3 py-2.5 text-slate-300">{ev.mode}</td>
-                      <td className="px-3 py-2.5 text-right text-slate-300">
+                      <td className="px-2.5 py-2.5 text-sky-300">
+                        {formatDirection(ev.direction)}
+                      </td>
+                      <td className="px-2.5 py-2.5 text-right text-slate-300">
                         {ev.frame}
                       </td>
-                      <td className="px-3 py-2.5 text-right text-slate-300">
-                        {ev.life}f
+                      <td className="px-2.5 py-2.5 text-right text-slate-300">
+                        {ev.hits}f
                       </td>
-                      <td className="px-4 py-2.5 text-right text-slate-400">
+                      <td className="px-3.5 py-2.5 text-right text-slate-400">
                         {ev.timestamp}
                       </td>
                     </tr>

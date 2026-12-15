@@ -1,13 +1,20 @@
 import React from 'react';
 import { AppState, type SceneMode, type SceneModeOverride } from '../core/config';
+import type { CountingLineOrientation } from '../core/tracker';
+import type { OccupancyLevel } from '../core/densityEstimator';
 
 interface MetricsBarProps {
   vehicleCount: number;
+  positiveDirectionCount: number;
+  negativeDirectionCount: number;
+  lineOrientation: CountingLineOrientation;
   sceneMode: SceneMode;
   modeOverride: SceneModeOverride;
   brightness: number;
-  avgDensity: number;
-  densityHistory: number[];
+  avgRoadOccupancyPct: number;
+  occupancyLevel: OccupancyLevel;
+  avgMotionIndex: number;
+  motionHistory: number[];
   activeTracks: number;
   frameIndex: number;
   appState: AppState;
@@ -15,11 +22,16 @@ interface MetricsBarProps {
 
 export const MetricsBar: React.FC<MetricsBarProps> = ({
   vehicleCount,
+  positiveDirectionCount,
+  negativeDirectionCount,
+  lineOrientation,
   sceneMode,
   modeOverride,
   brightness,
-  avgDensity,
-  densityHistory,
+  avgRoadOccupancyPct,
+  occupancyLevel,
+  avgMotionIndex,
+  motionHistory,
   activeTracks,
   frameIndex,
   appState,
@@ -31,18 +43,18 @@ export const MetricsBar: React.FC<MetricsBarProps> = ({
         ? 'Paused'
         : 'Ready';
 
-  const densityLabel =
-    avgDensity > 0.35 ? 'Heavy' : avgDensity > 0.12 ? 'Moderate' : 'Light';
+  const posArrow = lineOrientation === 'horizontal' ? '↓' : '→';
+  const negArrow = lineOrientation === 'horizontal' ? '↑' : '←';
 
-  // Build crisp inline SVG sparkline from the 10-frame densityHistory buffer
-  const maxVal = Math.max(0.5, ...densityHistory);
-  const sparkPoints = densityHistory
+  // Inline SVG sparkline from the 10-frame Motion Index buffer
+  const maxVal = Math.max(0.5, ...motionHistory);
+  const sparkPoints = motionHistory
     .map((val, idx) => {
       const x =
-        densityHistory.length <= 1
+        motionHistory.length <= 1
           ? 0
-          : (idx / (densityHistory.length - 1)) * 72;
-      const y = 22 - Math.min(1, val / maxVal) * 20;
+          : (idx / (motionHistory.length - 1)) * 64;
+      const y = 20 - Math.min(1, val / maxVal) * 18;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
@@ -50,10 +62,10 @@ export const MetricsBar: React.FC<MetricsBarProps> = ({
   return (
     <section
       aria-label="Pipeline telemetry"
-      className="grid grid-cols-2 border border-slate-800/90 bg-[#111827] rounded-xl sm:grid-cols-4"
+      className="grid grid-cols-2 border border-slate-800/90 bg-[#111827] rounded-xl lg:grid-cols-5"
     >
-      {/* Vehicles Counted */}
-      <div className="border-b border-r border-slate-800/90 px-4 py-2.5 sm:border-b-0 sm:px-5">
+      {/* Vehicles Counted with directional breakdown */}
+      <div className="border-b border-r border-slate-800/90 px-4 py-2.5 lg:border-b-0">
         <p className="text-xs font-medium text-slate-400">Vehicles Counted</p>
         <div className="mt-0.5 flex items-baseline gap-2">
           <span
@@ -62,56 +74,54 @@ export const MetricsBar: React.FC<MetricsBarProps> = ({
           >
             {vehicleCount}
           </span>
-          <span className="text-xs text-slate-400">crossed line</span>
+          <span
+            data-testid="directional-count"
+            className="font-mono text-xs text-slate-400 tabular-nums"
+          >
+            {posArrow} {positiveDirectionCount} · {negArrow} {negativeDirectionCount}
+          </span>
         </div>
       </div>
 
-      {/* Scene Mode */}
-      <div className="border-b border-slate-800/90 px-4 py-2.5 sm:border-b-0 sm:border-r sm:px-5">
-        <p className="text-xs font-medium text-slate-400">Scene Mode</p>
+      {/* Road Occupancy (%) — strictly foreground mask ratio within ROI */}
+      <div className="border-b border-slate-800/90 px-4 py-2.5 lg:border-b-0 lg:border-r">
+        <p className="text-xs font-medium text-slate-400">Road Occupancy</p>
         <div className="mt-0.5 flex items-baseline gap-2">
           <span
-            data-testid="scene-mode"
-            className={`font-mono text-2xl font-semibold ${
-              sceneMode === 'DAY' ? 'text-amber-300' : 'text-sky-300'
-            }`}
+            data-testid="road-occupancy"
+            className="font-mono text-2xl font-semibold text-sky-300 tabular-nums"
           >
-            {sceneMode}
+            {avgRoadOccupancyPct.toFixed(1)}%
           </span>
-          <span className="hidden font-mono text-xs text-slate-400 tabular-nums md:inline">
-            Luma {brightness.toFixed(1)} · {modeOverride === 'AUTO' ? 'Auto' : 'Manual'}
-          </span>
+          <span className="text-xs text-slate-400">{occupancyLevel} ROI</span>
         </div>
-        <p className="mt-0.5 font-mono text-xs text-slate-400 tabular-nums md:hidden">
-          Luma {brightness.toFixed(1)} · {modeOverride === 'AUTO' ? 'Auto' : 'Manual'}
-        </p>
       </div>
 
-      {/* Traffic Density */}
-      <div className="border-r border-slate-800/90 px-4 py-2.5 sm:px-5">
-        <p className="text-xs font-medium text-slate-400">Optical Flow Density</p>
+      {/* Motion Index — spatial-temporal intensity gradient magnitude */}
+      <div className="border-b border-r border-slate-800/90 px-4 py-2.5 lg:border-b-0">
+        <p className="text-xs font-medium text-slate-400">Motion Index</p>
         <div className="mt-0.5 flex items-center justify-between gap-2">
-          <div className="min-w-0">
+          <div className="flex items-baseline gap-1.5 min-w-0">
             <span
-              data-testid="traffic-density"
+              data-testid="motion-index"
               className="font-mono text-xl font-semibold text-slate-100 tabular-nums sm:text-2xl"
             >
-              {avgDensity.toFixed(4)}
+              {avgMotionIndex.toFixed(3)}
             </span>
-            <p className="text-xs text-slate-400">{densityLabel} flow</p>
+            <span className="hidden text-xs text-slate-500 xl:inline">idx</span>
           </div>
           <svg
-            width="68"
-            height="24"
-            viewBox="0 0 74 26"
+            width="64"
+            height="22"
+            viewBox="0 0 66 24"
             className="hidden shrink-0 overflow-visible sm:block"
             aria-hidden="true"
           >
             <line
               x1="0"
-              y1="23"
-              x2="72"
-              y2="23"
+              y1="21"
+              x2="64"
+              y2="21"
               stroke="#1E293B"
               strokeWidth="1"
             />
@@ -129,8 +139,26 @@ export const MetricsBar: React.FC<MetricsBarProps> = ({
         </div>
       </div>
 
+      {/* Scene Mode */}
+      <div className="border-b border-slate-800/90 px-4 py-2.5 lg:border-b-0 lg:border-r">
+        <p className="text-xs font-medium text-slate-400">Scene Mode</p>
+        <div className="mt-0.5 flex items-baseline gap-2">
+          <span
+            data-testid="scene-mode"
+            className={`font-mono text-2xl font-semibold ${
+              sceneMode === 'DAY' ? 'text-amber-300' : 'text-sky-300'
+            }`}
+          >
+            {sceneMode}
+          </span>
+          <span className="font-mono text-xs text-slate-400 tabular-nums">
+            Luma {brightness.toFixed(0)} · {modeOverride === 'AUTO' ? 'Auto' : 'Manual'}
+          </span>
+        </div>
+      </div>
+
       {/* Active Tracks & Pipeline State */}
-      <div className="px-4 py-2.5 sm:px-5">
+      <div className="col-span-2 px-4 py-2.5 lg:col-span-1">
         <p className="text-xs font-medium text-slate-400">Active Tracks</p>
         <div className="mt-0.5 flex items-baseline gap-2">
           <span
@@ -139,14 +167,10 @@ export const MetricsBar: React.FC<MetricsBarProps> = ({
           >
             {activeTracks}
           </span>
-          <span className="text-xs text-slate-400">in ROI</span>
-          <span className="hidden font-mono text-xs text-slate-400 tabular-nums md:inline">
-            · {stateLabel} · F{frameIndex}
+          <span className="font-mono text-xs text-slate-400 tabular-nums">
+            in ROI · {stateLabel} · F{frameIndex}
           </span>
         </div>
-        <p className="mt-0.5 font-mono text-xs text-slate-400 tabular-nums md:hidden">
-          {stateLabel} · Frame {frameIndex}
-        </p>
       </div>
     </section>
   );

@@ -18,12 +18,19 @@ import {
 } from 'lucide-react';
 import { AppState, type VideoSourceId } from '../core/config';
 import type { WebcamStatus } from '../core/webcamState';
+import {
+  formatDuration,
+  formatFileSize,
+  type VideoMetadata,
+} from '../core/videoValidator';
 import type { OverlayOptions } from '../utils/uiDraw';
 
 interface PipelineControlsProps {
   appState: AppState;
   sourceId: VideoSourceId;
   uploadedFileName: string | null;
+  videoMetadata: VideoMetadata | null;
+  videoEnded: boolean;
   webcamStatus: WebcamStatus;
   overlays: OverlayOptions;
   onToggleRun: () => void;
@@ -38,6 +45,8 @@ export const PipelineControls: React.FC<PipelineControlsProps> = ({
   appState,
   sourceId,
   uploadedFileName,
+  videoMetadata,
+  videoEnded,
   webcamStatus,
   overlays,
   onToggleRun,
@@ -50,9 +59,11 @@ export const PipelineControls: React.FC<PipelineControlsProps> = ({
   const primaryLabel =
     appState === AppState.Running
       ? 'Pause'
-      : appState === AppState.Paused
-        ? 'Resume'
-        : 'Start';
+      : sourceId === 'upload' && videoEnded
+        ? 'Restart'
+        : appState === AppState.Paused
+          ? 'Resume'
+          : 'Start';
 
   const hasPlayableInput =
     sourceId === 'night_highway' ||
@@ -212,19 +223,31 @@ export const PipelineControls: React.FC<PipelineControlsProps> = ({
         </div>
       </div>
 
-      {/* Row 2: Overlay layer toggles + active uploaded file label */}
+      {/* Row 2: Overlay layer toggles + active uploaded file metadata */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800/80 pt-2.5">
-        <div className="flex min-w-0 items-center gap-2 text-xs text-slate-400">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-slate-400">
           <span className="font-medium shrink-0">Visualization Layers</span>
           {sourceId === 'upload' && uploadedFileName && (
             <>
               <span aria-hidden="true">·</span>
               <span
                 data-testid="uploaded-file-name"
-                className="max-w-[220px] truncate font-mono text-emerald-400"
+                className="max-w-[180px] truncate font-mono text-emerald-400"
               >
                 {uploadedFileName}
               </span>
+              {videoMetadata && videoMetadata.validDimensions && (
+                <span
+                  data-testid="uploaded-file-meta"
+                  className="font-mono text-[11px] text-slate-400 tabular-nums"
+                >
+                  {videoMetadata.width}×{videoMetadata.height}
+                  {videoMetadata.durationSec > 0
+                    ? ` · ${formatDuration(videoMetadata.durationSec)}`
+                    : ''}
+                  {` · ${formatFileSize(videoMetadata.fileSizeBytes)}`}
+                </span>
+              )}
             </>
           )}
         </div>

@@ -13,14 +13,18 @@ import {
   type VideoSourceId,
 } from './core/config';
 import { analyzeScene } from './core/sceneAnalyzer';
-import { BackgroundSubtractorDetector } from './core/detector';
+import { AdaptiveGaussianBackgroundSubtractor } from './core/detector';
 import {
-  EuclideanDistTracker,
+  MultiObjectTracker,
   VehicleCounter,
   type CountedVehicleEvent,
+  type CountingLineConfig,
   type TrackedBox,
 } from './core/tracker';
-import { MotionDensityEstimator } from './core/densityEstimator';
+import {
+  MotionAndOccupancyAnalyzer,
+  type OccupancyLevel,
+} from './core/densityEstimator';
 import {
   HighwayTrafficSimulator,
   type SyntheticScenario,
@@ -31,6 +35,15 @@ import {
   type WebcamErrorInfo,
   type WebcamStatus,
 } from './core/webcamState';
+import {
+  classifyVideoMediaError,
+  createInitialVideoInputState,
+  extractVideoMetadata,
+  transitionVideoState,
+  validateVideoFile,
+  type VideoInputState,
+} from './core/videoValidator';
+import { PipelinePerfMonitor, type PerfSnapshot } from './core/perfMonitor';
 import { drawVisionOverlays, type OverlayOptions } from './utils/uiDraw';
 import { TopBar, type InspectorTab } from './components/TopBar';
 import { MetricsBar } from './components/MetricsBar';
@@ -38,7 +51,18 @@ import { PipelineControls } from './components/PipelineControls';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { ViewportPromptOverlay } from './components/ViewportPromptOverlay';
 
-const FRAME_INTERVAL_MS = 33; // ~30 FPS matching standard OpenCV cv2.waitKey(30)
+const TARGET_FPS = 30;
+const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
+
+const INITIAL_PERF: PerfSnapshot = {
+  processingFps: 0,
+  avgProcessingMs: 0,
+  p95ProcessingMs: 0,
+  lastProcessingMs: 0,
+  droppedFrames: 0,
+  totalProcessedFrames: 0,
+  budgetMs: Number(FRAME_INTERVAL_MS.toFixed(1)),
+};
 
 export function App() {
   // Core UI state — Uploaded Video is the default input; camera is never requested automatically
@@ -46,6 +70,9 @@ export function App() {
 
   const [sourceId, setSourceId] = useState<VideoSourceId>('upload');
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [videoInputState, setVideoInputState] = useState<VideoInputState>(
+    createInitialVideoInputState,
+  );
   const [streamError, setStreamError] = useState<string | null>(null);
   const [webcamStatus, setWebcamStatus] = useState<WebcamStatus>('idle');
   const [webcamError, setWebcamError] = useState<WebcamErrorInfo | null>(null);
@@ -56,11 +83,16 @@ export function App() {
   const [settings, setSettings] = useState<SceneSettings>({ ...NIGHT_SETTINGS });
 
   const [vehicleCount, setVehicleCount] = useState<number>(0);
-  const [avgDensity, setAvgDensity] = useState<number>(0);
-  const [densityHistory, setDensityHistory] = useState<number[]>([]);
+  const [positiveDirCount, setPositiveDirCount] = useState<number>(0);
+  const [negativeDirCount, setNegativeDirCount] = useState<number>(0);
+  const [avgRoadOccupancyPct, setAvgRoadOccupancyPct] = useState<number>(0);
+  const [occupancyLevel, setOccupancyLevel] = useState<OccupancyLevel>('Free');
+  const [avgMotionIndex, setAvgMotionIndex] = useState<number>(0);
+  const [motionHistory, setMotionHistory] = useState<number[]>([]);
   const [activeTracks, setActiveTracks] = useState<number>(0);
   const [frameIndex, setFrameIndex] = useState<number>(0);
   const [events, setEvents] = useState<CountedVehicleEvent[]>([]);
+  const [perfSnapshot, setPerfSnapshot] = useState<PerfSnapshot>(INITIAL_PERF);
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('parameters');
   const [activeNav, setActiveNav] = useState<'live' | InspectorTab>('live');
@@ -80,17 +112,23 @@ export function App() {
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
   const uploadedUrlRef = useRef<string | null>(null);
+  const pendingUploadMetaRef = useRef<{ name: string; size: number } | null>(null);
 
   // Computer Vision Engine Refs (never re-created on React re-renders)
   const simulatorRef = useRef<HighwayTrafficSimulator>(
     new HighwayTrafficSimulator('night_highway'),
   );
-  const detectorRef = useRef<BackgroundSubtractorDetector>(
-    new BackgroundSubtractorDetector(),
+  const detectorRef = useRef<AdaptiveGaussianBackgroundSubtractor>(
+    new AdaptiveGaussianBackgroundSubtractor(),
   );
-  const trackerRef = useRef<EuclideanDistTracker>(new EuclideanDistTracker());
+  const trackerRef = useRef<MultiObjectTracker>(new MultiObjectTracker());
   const counterRef = useRef<VehicleCounter>(new VehicleCounter());
-  const densityRef = useRef<MotionDensityEstimator>(new MotionDensityEstimator(10));
+  const motionRef = useRef<MotionAndOccupancyAnalyzer>(
+    new MotionAndOccupancyAnalyzer(10),
+  );
+  const perfMonitorRef = useRef<PipelinePerfMonitor>(
+    new PipelinePerfMonitor(TARGET_FPS, 60),
+  );
 
   // Mutable live pipeline state accessed inside requestAnimationFrame
   const appStateRef = useRef<AppState>(appState);
@@ -106,7 +144,8 @@ export function App() {
     width: number;
     height: number;
   }>({ mask: null, width: 0, height: 0 });
-  const lastDensityRef = useRef<number>(0);
+  const lastOccupancyRef = useRef<number>(0);
+  const lastMotionIndexRef = useRef<number>(0);
   const hasAutoConfiguredRef = useRef<boolean>(false);
   const webcamRequestIdRef = useRef<number>(0);
 
@@ -126,6 +165,13 @@ export function App() {
   useEffect(() => {
     overlaysRef.current = overlays;
   }, [overlays]);
+
+  const revokeUploadedUrl = useCallback(() => {
+    if (uploadedUrlRef.current) {
+      URL.revokeObjectURL(uploadedUrlRef.current);
+      uploadedUrlRef.current = null;
+    }
+  }, []);
 
   const clearDisplayCanvas = useCallback(() => {
     const display = displayCanvasRef.current;
@@ -201,16 +247,15 @@ export function App() {
         simulatorRef.current.render(srcCtx);
       } else {
         const video = videoElementRef.current;
-        if (!video || video.readyState < 2) {
+        if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
           srcCtx.fillStyle = '#0B0F17';
           srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
           return null;
         }
-        // Letterbox / cover draw of real uploaded video or webcam stream
         srcCtx.fillStyle = '#0B0F17';
         srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
-        const vw = video.videoWidth || PROCESS_WIDTH;
-        const vh = video.videoHeight || PROCESS_HEIGHT;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
         const scale = Math.min(PROCESS_WIDTH / vw, PROCESS_HEIGHT / vh);
         const dw = vw * scale;
         const dh = vh * scale;
@@ -242,7 +287,8 @@ export function App() {
       settings: settingsRef.current,
       mode: settingsRef.current.mode,
       vehicleCount: counterRef.current.vehicleCount,
-      avgDensity: lastDensityRef.current,
+      avgRoadOccupancyPct: lastOccupancyRef.current,
+      avgMotionIndex: lastMotionIndexRef.current,
       appState: appStateRef.current,
       boxes: lastBoxesRef.current,
       trails: trackerRef.current.trails,
@@ -255,12 +301,12 @@ export function App() {
   }, []);
 
   /**
-   * Processes a single computer-vision frame (scene analysis on frame 0,
-   * background subtraction, Euclidean tracking, line crossing count, optical
-   * flow density, and display rendering).
+   * Processes a single computer-vision frame and records real CV execution
+   * latency and throughput in PipelinePerfMonitor.
    */
   const processSingleFrame = useCallback(
     (advanceSource: boolean, forceSyncUi = false) => {
+      const startMs = performance.now();
       const rgba = captureSourceFrame(advanceSource);
       if (!rgba) {
         paintDisplayCanvas();
@@ -281,7 +327,7 @@ export function App() {
         frameCountRef.current += 1;
         const activeSettings = settingsRef.current;
 
-        // 1. Background subtraction + contour bounding boxes inside ROI
+        // 1. Adaptive single-Gaussian background subtraction + morphology + connected components
         const detOut = detectorRef.current.detect(
           rgba,
           ANALYSIS_WIDTH,
@@ -297,21 +343,28 @@ export function App() {
           height: detOut.roiHeight,
         };
 
-        // 2. Multi-object Euclidean distance tracking
+        // 2. Multi-object tracking (constant-velocity prediction + IoU/distance Hungarian assignment)
         const trackedRaw = trackerRef.current.update(
           detOut.detections,
           activeSettings.maxTrackDistance,
         );
 
-        // 3. Counting line crossing evaluation (life >= 3 & cy > lineY)
+        // 3. Genuine directional line-crossing evaluation (horizontal or vertical)
         const roiY1 = Math.round(PROCESS_HEIGHT * activeSettings.roiStart);
-        const lineY = Math.round(PROCESS_HEIGHT * activeSettings.lineRatio);
+        const lineConfig: CountingLineConfig = {
+          orientation: activeSettings.lineOrientation,
+          position:
+            activeSettings.lineOrientation === 'horizontal'
+              ? Math.round(PROCESS_HEIGHT * activeSettings.lineRatio)
+              : Math.round(PROCESS_WIDTH * activeSettings.lineRatio),
+        };
         const evalResult = counterRef.current.evaluate(
           trackedRaw,
           roiY1,
-          lineY,
+          lineConfig,
           frameCountRef.current,
           activeSettings.mode,
+          trackerRef.current.getActiveTrackIds(),
         );
 
         lastBoxesRef.current = evalResult.boxes;
@@ -322,31 +375,45 @@ export function App() {
           lineFlashRef.current -= 1;
         }
 
-        // 4. Optical flow motion density inside ROI
-        const dens = densityRef.current.update(
+        // 4. Separate Road Occupancy (%) and gradient Motion Index inside ROI
+        const metrics = motionRef.current.update(
           detOut.roiGray,
           detOut.roiWidth,
           detOut.roiHeight,
+          detOut.roiMask,
+          detOut.foregroundPixelCount,
         );
-        lastDensityRef.current = dens.average;
+        lastOccupancyRef.current = metrics.avgRoadOccupancyPct;
+        lastMotionIndexRef.current = metrics.avgMotionIndex;
 
-        // Sync React telemetry smoothly (immediately on count change or every 3 frames)
+        paintDisplayCanvas();
+
+        const endMs = performance.now();
+        perfMonitorRef.current.recordFrame(endMs - startMs, endMs);
+
+        // Sync React telemetry (immediately on count change or every 3 frames)
         if (
           forceSyncUi ||
           evalResult.newlyCounted.length > 0 ||
           frameCountRef.current % 3 === 0
         ) {
           setVehicleCount(evalResult.vehicleCount);
-          setAvgDensity(dens.average);
-          setDensityHistory(dens.history);
+          setPositiveDirCount(evalResult.positiveDirectionCount);
+          setNegativeDirCount(evalResult.negativeDirectionCount);
+          setAvgRoadOccupancyPct(metrics.avgRoadOccupancyPct);
+          setOccupancyLevel(metrics.occupancyLevel);
+          setAvgMotionIndex(metrics.avgMotionIndex);
+          setMotionHistory(metrics.motionHistory);
           setActiveTracks(evalResult.boxes.length);
           setFrameIndex(frameCountRef.current);
+          setPerfSnapshot(perfMonitorRef.current.getSnapshot(endMs));
           if (evalResult.newlyCounted.length > 0) {
             setEvents((prev) =>
               [...evalResult.newlyCounted, ...prev].slice(0, 120),
             );
           }
         }
+        return;
       }
 
       paintDisplayCanvas();
@@ -362,22 +429,29 @@ export function App() {
       detectorRef.current.reset();
       trackerRef.current.reset();
       counterRef.current.reset();
-      densityRef.current.reset();
+      motionRef.current.reset();
+      perfMonitorRef.current.reset();
       frameCountRef.current = 0;
       lineFlashRef.current = 0;
       lastBoxesRef.current = [];
       lastMaskRef.current = { mask: null, width: 0, height: 0 };
-      lastDensityRef.current = 0;
+      lastOccupancyRef.current = 0;
+      lastMotionIndexRef.current = 0;
       if (reconfigureScene) {
         hasAutoConfiguredRef.current = false;
       }
 
       setVehicleCount(0);
-      setAvgDensity(0);
-      setDensityHistory([]);
+      setPositiveDirCount(0);
+      setNegativeDirCount(0);
+      setAvgRoadOccupancyPct(0);
+      setOccupancyLevel('Free');
+      setAvgMotionIndex(0);
+      setMotionHistory([]);
       setActiveTracks(0);
       setFrameIndex(0);
       setEvents([]);
+      setPerfSnapshot(INITIAL_PERF);
       setAppState(nextState);
       appStateRef.current = nextState;
 
@@ -388,7 +462,6 @@ export function App() {
         curSource === 'rush_hour'
       ) {
         simulatorRef.current.reset();
-        // Prime background model with frame 0 so display renders immediately
         const rgba = captureSourceFrame(false);
         if (rgba) {
           if (reconfigureScene) {
@@ -434,9 +507,7 @@ export function App() {
     clearDisplayCanvas();
     return () => {
       stopWebcam();
-      if (uploadedUrlRef.current) {
-        URL.revokeObjectURL(uploadedUrlRef.current);
-      }
+      revokeUploadedUrl();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -463,7 +534,7 @@ export function App() {
 
     const loop = (timestamp: number) => {
       if (appStateRef.current === AppState.Running) {
-        if (timestamp - lastTick >= FRAME_INTERVAL_MS) {
+        if (timestamp - lastTick >= FRAME_INTERVAL_MS - 1) {
           lastTick = timestamp;
           processSingleFrame(true, false);
         }
@@ -494,32 +565,70 @@ export function App() {
     setStreamError(null);
     if (appState === AppState.Running) {
       setAppState(AppState.Paused);
+      setVideoInputState((prev) => transitionVideoState(prev, { type: 'PAUSE' }));
     } else {
+      // If an uploaded video reached its end, restart cleanly from 0 with fresh CV state
+      if (
+        sourceId === 'upload' &&
+        videoInputState.phase === 'ended' &&
+        videoElementRef.current
+      ) {
+        videoElementRef.current.currentTime = 0;
+        setVideoInputState((prev) => transitionVideoState(prev, { type: 'RESTART' }));
+        resetPipelineState(AppState.Running, false);
+        perfMonitorRef.current.markResumed();
+        return;
+      }
+
+      perfMonitorRef.current.markResumed();
       setAppState(AppState.Running);
+      setVideoInputState((prev) => transitionVideoState(prev, { type: 'PLAY' }));
     }
   };
 
   const handleStepFrame = () => {
     if (appState === AppState.Running) return;
     if (sourceId === 'upload' && videoElementRef.current) {
-      videoElementRef.current.currentTime = Math.min(
-        videoElementRef.current.duration || 0,
-        videoElementRef.current.currentTime + 1 / 30,
-      );
+      const video = videoElementRef.current;
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      if (duration > 0 && video.currentTime >= duration - 0.02) {
+        video.currentTime = 0;
+        detectorRef.current.reset();
+        motionRef.current.reset();
+        setVideoInputState((prev) =>
+          transitionVideoState(prev, { type: 'SEEK_COMPLETE', timeSec: 0, wasPlaying: false }),
+        );
+      } else {
+        video.currentTime = Math.min(duration || video.currentTime + 1 / 30, video.currentTime + 1 / 30);
+      }
     }
     setAppState(AppState.Paused);
     appStateRef.current = AppState.Paused;
+    perfMonitorRef.current.markResumed();
     processSingleFrame(true, true);
   };
 
   const handleReset = () => {
     setStreamError(null);
+    if (sourceId === 'upload' && videoElementRef.current && uploadedUrlRef.current) {
+      videoElementRef.current.currentTime = 0;
+      setVideoInputState((prev) =>
+        prev.metadata
+          ? {
+              ...prev,
+              phase: 'ready',
+              currentTimeSec: 0,
+              needsCvReset: false,
+              errorMessage: null,
+            }
+          : prev,
+      );
+    }
     resetPipelineState(AppState.Ready, true);
   };
 
   const handleSelectSource = (nextSource: VideoSourceId) => {
     setStreamError(null);
-    // Always stop and release camera tracks whenever leaving webcam mode
     if (sourceIdRef.current === 'webcam' && nextSource !== 'webcam') {
       stopWebcam();
       setWebcamStatus('idle');
@@ -545,7 +654,6 @@ export function App() {
     }
 
     if (nextSource === 'webcam') {
-      // Never request camera permission automatically — wait for explicit "Enable Webcam" click
       stopWebcam();
       setWebcamStatus('idle');
       setWebcamError(null);
@@ -577,8 +685,6 @@ export function App() {
         audio: false,
       });
 
-      // If the user cancelled or switched modes while permission dialog was open,
-      // immediately release the acquired camera tracks.
       if (
         requestId !== webcamRequestIdRef.current ||
         sourceIdRef.current !== 'webcam'
@@ -605,6 +711,7 @@ export function App() {
         await videoElementRef.current.play();
       }
 
+      perfMonitorRef.current.markResumed();
       setWebcamStatus('active');
       setAppState(AppState.Running);
       appStateRef.current = AppState.Running;
@@ -620,9 +727,6 @@ export function App() {
     }
   };
 
-  /**
-   * Stops the active webcam stream and releases hardware camera tracks cleanly.
-   */
   const handleStopWebcam = (exitToUpload = false) => {
     stopWebcam();
     setWebcamStatus('idle');
@@ -641,15 +745,33 @@ export function App() {
     stopWebcam();
     setWebcamStatus('idle');
     setWebcamError(null);
-    if (uploadedUrlRef.current) {
-      URL.revokeObjectURL(uploadedUrlRef.current);
-    }
-    const url = URL.createObjectURL(file);
-    uploadedUrlRef.current = url;
-    setUploadedFileName(file.name);
 
     sourceIdRef.current = 'upload';
     setSourceId('upload');
+
+    // Validate file type, extension, and size before creating an Object URL
+    const validation = validateVideoFile(file);
+    if (!validation.valid) {
+      revokeUploadedUrl();
+      pendingUploadMetaRef.current = null;
+      setUploadedFileName(null);
+      setVideoInputState((prev) =>
+        transitionVideoState(prev, {
+          type: 'VALIDATION_FAILED',
+          message: validation.message,
+        }),
+      );
+      resetPipelineState(AppState.Ready, true);
+      return;
+    }
+
+    revokeUploadedUrl();
+    const url = URL.createObjectURL(file);
+    uploadedUrlRef.current = url;
+    pendingUploadMetaRef.current = { name: file.name, size: file.size };
+    setUploadedFileName(file.name);
+    setVideoInputState((prev) => transitionVideoState(prev, { type: 'LOAD_START' }));
+
     resetPipelineState(AppState.Ready, true);
 
     const video = videoElementRef.current;
@@ -670,6 +792,7 @@ export function App() {
     settingsRef.current = preset;
     setSettings(preset);
     detectorRef.current.reset();
+    motionRef.current.reset();
   };
 
   const handleUpdateSetting = <K extends keyof SceneSettings>(
@@ -681,6 +804,14 @@ export function App() {
       settingsRef.current = next;
       return next;
     });
+
+    if (key === 'lineOrientation') {
+      counterRef.current.reset();
+      setVehicleCount(0);
+      setPositiveDirCount(0);
+      setNegativeDirCount(0);
+      setEvents([]);
+    }
   };
 
   const handleResetDefaults = () => {
@@ -688,6 +819,7 @@ export function App() {
     settingsRef.current = preset;
     setSettings(preset);
     detectorRef.current.reset();
+    motionRef.current.reset();
   };
 
   const handleToggleOverlay = (key: keyof OverlayOptions) => {
@@ -696,11 +828,12 @@ export function App() {
 
   const handleExportCsv = () => {
     if (events.length === 0) return;
-    const header = 'id,mode,frame,centroid_y,life_frames,width_px,height_px,time\n';
+    const header =
+      'id,mode,orientation,direction,frame,centroid_x,centroid_y,life_frames,hits,width_px,height_px,time\n';
     const rows = events
       .map(
         (e) =>
-          `${e.id},${e.mode},${e.frame},${e.centroidY},${e.life},${e.width},${e.height},${e.timestamp}`,
+          `${e.id},${e.mode},${e.orientation},${e.direction},${e.frame},${e.centroidX},${e.centroidY},${e.life},${e.hits},${e.width},${e.height},${e.timestamp}`,
       )
       .join('\n');
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
@@ -750,11 +883,16 @@ export function App() {
         {/* Top Metrics Strip */}
         <MetricsBar
           vehicleCount={vehicleCount}
+          positiveDirectionCount={positiveDirCount}
+          negativeDirectionCount={negativeDirCount}
+          lineOrientation={settings.lineOrientation}
           sceneMode={settings.mode}
           modeOverride={modeOverride}
           brightness={brightness}
-          avgDensity={avgDensity}
-          densityHistory={densityHistory}
+          avgRoadOccupancyPct={avgRoadOccupancyPct}
+          occupancyLevel={occupancyLevel}
+          avgMotionIndex={avgMotionIndex}
+          motionHistory={motionHistory}
           activeTracks={activeTracks}
           frameIndex={frameIndex}
           appState={appState}
@@ -784,17 +922,74 @@ export function App() {
                 ref={videoElementRef}
                 muted
                 playsInline
+                onLoadedMetadata={(e) => {
+                  if (sourceIdRef.current !== 'upload') return;
+                  const video = e.currentTarget;
+                  const pending = pendingUploadMetaRef.current;
+                  const meta = extractVideoMetadata(
+                    video,
+                    pending?.name ?? uploadedFileName ?? 'video',
+                    pending?.size ?? 0,
+                  );
+                  const nextState = transitionVideoState(videoInputState, {
+                    type: 'METADATA_LOADED',
+                    metadata: meta,
+                  });
+                  setVideoInputState(nextState);
+                  if (!meta.validDimensions) {
+                    revokeUploadedUrl();
+                    pendingUploadMetaRef.current = null;
+                    setUploadedFileName(null);
+                    clearDisplayCanvas();
+                  }
+                }}
                 onLoadedData={() => {
+                  if (sourceIdRef.current === 'upload') {
+                    processSingleFrame(false, true);
+                  }
+                }}
+                onSeeked={(e) => {
+                  if (sourceIdRef.current !== 'upload') return;
+                  // Seeking invalidates background model & temporal motion history
+                  detectorRef.current.reset();
+                  motionRef.current.reset();
+                  perfMonitorRef.current.markResumed();
+                  setVideoInputState((prev) =>
+                    transitionVideoState(prev, {
+                      type: 'SEEK_COMPLETE',
+                      timeSec: e.currentTarget.currentTime,
+                      wasPlaying: appStateRef.current === AppState.Running,
+                    }),
+                  );
                   processSingleFrame(false, true);
                 }}
                 onEnded={() => {
-                  // Auto-pause at end of uploaded video matching main.py line 64
-                  setAppState(AppState.Paused);
+                  if (sourceIdRef.current === 'upload') {
+                    setAppState(AppState.Paused);
+                    appStateRef.current = AppState.Paused;
+                    setVideoInputState((prev) =>
+                      transitionVideoState(prev, { type: 'ENDED' }),
+                    );
+                  }
                 }}
-                onError={() => {
-                  if (sourceId === 'upload') {
-                    setStreamError(
-                      'Could not decode this video file. Try an MP4 (H.264) or WebM video.',
+                onError={(e) => {
+                  if (sourceIdRef.current === 'upload') {
+                    const mediaErr = e.currentTarget.error;
+                    const classified = classifyVideoMediaError(
+                      mediaErr?.code,
+                      mediaErr?.message,
+                    );
+                    revokeUploadedUrl();
+                    pendingUploadMetaRef.current = null;
+                    setUploadedFileName(null);
+                    setAppState(AppState.Ready);
+                    appStateRef.current = AppState.Ready;
+                    clearDisplayCanvas();
+                    setVideoInputState((prev) =>
+                      transitionVideoState(prev, {
+                        type: 'MEDIA_ERROR',
+                        message: classified.message,
+                      }),
                     );
                   }
                 }}
@@ -805,6 +1000,7 @@ export function App() {
               <ViewportPromptOverlay
                 sourceId={sourceId}
                 hasUploadedVideo={Boolean(uploadedFileName)}
+                uploadError={videoInputState.errorMessage}
                 webcamStatus={webcamStatus}
                 webcamError={webcamError}
                 onUploadFile={handleUploadFile}
@@ -813,7 +1009,7 @@ export function App() {
                 onCancelWebcam={() => handleStopWebcam(true)}
               />
 
-              {/* Error banner when an uploaded video file fails to decode */}
+              {/* Runtime error banner if an active stream encounters an issue */}
               {streamError && (
                 <div
                   role="alert"
@@ -835,6 +1031,8 @@ export function App() {
               appState={appState}
               sourceId={sourceId}
               uploadedFileName={uploadedFileName}
+              videoMetadata={videoInputState.metadata}
+              videoEnded={videoInputState.phase === 'ended'}
               webcamStatus={webcamStatus}
               overlays={overlays}
               onToggleRun={handleToggleRun}
@@ -862,6 +1060,7 @@ export function App() {
             events={events}
             onClearEvents={() => setEvents([])}
             onExportCsv={handleExportCsv}
+            perf={perfSnapshot}
           />
         </div>
       </main>

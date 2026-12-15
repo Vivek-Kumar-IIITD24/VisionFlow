@@ -5,7 +5,7 @@ import {
   type SceneMode,
   type SceneSettings,
 } from '../core/config';
-import type { TrackedBox } from '../core/tracker';
+import type { CrossingDirectionLabel, TrackedBox } from '../core/tracker';
 
 export interface OverlayOptions {
   showBoxes: boolean;
@@ -20,7 +20,8 @@ export interface RenderOverlayParams {
   settings: SceneSettings;
   mode: SceneMode;
   vehicleCount: number;
-  avgDensity: number;
+  avgRoadOccupancyPct: number;
+  avgMotionIndex: number;
   appState: AppState;
   boxes: TrackedBox[];
   trails: Map<number, Array<[number, number]>>;
@@ -33,30 +34,51 @@ export interface RenderOverlayParams {
 
 let maskOffscreen: HTMLCanvasElement | null = null;
 let maskCtx: CanvasRenderingContext2D | null = null;
+let maskImageData: ImageData | null = null;
 
-function ensureMaskCanvas(w: number, h: number): CanvasRenderingContext2D | null {
+function ensureMaskCanvas(
+  w: number,
+  h: number,
+): { ctx: CanvasRenderingContext2D; imgData: ImageData } | null {
   if (typeof document === 'undefined') return null;
   if (!maskOffscreen) {
     maskOffscreen = document.createElement('canvas');
   }
-  if (maskOffscreen.width !== w || maskOffscreen.height !== h) {
+  if (maskOffscreen.width !== w || maskOffscreen.height !== h || !maskCtx || !maskImageData) {
     maskOffscreen.width = w;
     maskOffscreen.height = h;
     maskCtx = maskOffscreen.getContext('2d');
+    maskImageData = maskCtx ? maskCtx.createImageData(w, h) : null;
   }
-  return maskCtx;
+  if (!maskCtx || !maskImageData) return null;
+  return { ctx: maskCtx, imgData: maskImageData };
+}
+
+function directionArrow(dir?: CrossingDirectionLabel): string {
+  switch (dir) {
+    case 'down':
+      return ' ↓';
+    case 'up':
+      return ' ↑';
+    case 'right':
+      return ' →';
+    case 'left':
+      return ' ←';
+    default:
+      return '';
+  }
 }
 
 /**
- * Renders VisionFlow computer vision overlays onto the 1280x720 display canvas,
- * faithfully porting utils/ui_draw.py & main.py visual annotations.
+ * Renders VisionFlow computer vision overlays onto the 1280x720 display canvas.
  */
 export function drawVisionOverlays({
   ctx,
   settings,
   mode,
   vehicleCount,
-  avgDensity,
+  avgRoadOccupancyPct,
+  avgMotionIndex,
   appState,
   boxes,
   trails,
@@ -70,15 +92,19 @@ export function drawVisionOverlays({
   const h = PROCESS_HEIGHT;
   const roiY1 = Math.round(h * settings.roiStart);
   const roiY2 = Math.round(h * settings.roiEnd);
-  const lineY = Math.round(h * settings.lineRatio);
+  const isHorizontal = settings.lineOrientation === 'horizontal';
+  const linePos = isHorizontal
+    ? Math.round(h * settings.lineRatio)
+    : Math.round(w * settings.lineRatio);
 
-  // 1. Optional live MOG2 foreground mask visualization inside ROI
+  // 1. Optional live adaptive single-Gaussian foreground mask visualization inside ROI
   if (options.showFgMask && roiMask && maskWidth > 0 && maskHeight > 0) {
-    const mCtx = ensureMaskCanvas(maskWidth, maskHeight);
-    if (mCtx && maskOffscreen) {
-      const imgData = mCtx.createImageData(maskWidth, maskHeight);
+    const maskSurface = ensureMaskCanvas(maskWidth, maskHeight);
+    if (maskSurface && maskOffscreen) {
+      const { ctx: mCtx, imgData } = maskSurface;
       const data = imgData.data;
-      for (let i = 0; i < roiMask.length; i++) {
+      const len = Math.min(roiMask.length, maskWidth * maskHeight);
+      for (let i = 0; i < len; i++) {
         const p = i * 4;
         if (roiMask[i] > 0) {
           data[p] = 16;
@@ -100,15 +126,13 @@ export function drawVisionOverlays({
     }
   }
 
-  // 2. ROI Zone & Counting Line
+  // 2. ROI Zone & Horizontal/Vertical Counting Line
   if (options.showRoiAndLine) {
-    // Subtle shading outside ROI to emphasize active detection zone
     ctx.save();
     ctx.fillStyle = 'rgba(11, 15, 23, 0.28)';
     ctx.fillRect(0, 0, w, roiY1);
     ctx.fillRect(0, roiY2, w, h - roiY2);
 
-    // ROI bounding borders (cyan/amber technical line matching OpenCV (255,255,0) BGR -> Cyan)
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
     ctx.lineWidth = 2;
     ctx.setLineDash([10, 6]);
@@ -120,7 +144,6 @@ export function drawVisionOverlays({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // ROI label tag
     ctx.font = '600 13px "IBM Plex Mono", monospace';
     ctx.fillStyle = 'rgba(11, 15, 23, 0.8)';
     ctx.fillRect(14, roiY1 + 8, 178, 24);
@@ -131,19 +154,35 @@ export function drawVisionOverlays({
       roiY1 + 24,
     );
 
-    // Horizontal Counting Line (flashes bright green on crossing as in main.py line 97)
     const isFlashing = lineFlashFrames > 0;
     ctx.strokeStyle = isFlashing ? '#10B981' : '#EF4444';
     ctx.lineWidth = isFlashing ? 5 : 3;
     ctx.beginPath();
-    ctx.moveTo(0, lineY);
-    ctx.lineTo(w, lineY);
+    if (isHorizontal) {
+      ctx.moveTo(0, linePos);
+      ctx.lineTo(w, linePos);
+    } else {
+      ctx.moveTo(linePos, roiY1);
+      ctx.lineTo(linePos, roiY2);
+    }
     ctx.stroke();
 
+    const lineLabel = isHorizontal
+      ? `COUNT LINE Y ${Math.round(settings.lineRatio * 100)}%`
+      : `COUNT LINE X ${Math.round(settings.lineRatio * 100)}%`;
+    const labelW = ctx.measureText(lineLabel).width + 18;
     ctx.fillStyle = isFlashing ? 'rgba(16, 185, 129, 0.92)' : 'rgba(239, 68, 68, 0.88)';
-    ctx.fillRect(w - 156, lineY - 26, 142, 22);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillText(`COUNT LINE ${Math.round(settings.lineRatio * 100)}%`, w - 148, lineY - 11);
+    if (isHorizontal) {
+      ctx.fillRect(w - labelW - 14, linePos - 26, labelW, 22);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(lineLabel, w - labelW - 5, linePos - 11);
+    } else {
+      const boxX = Math.max(14, Math.min(w - labelW - 14, linePos + 10));
+      const boxY = roiY1 + 8;
+      ctx.fillRect(boxX, boxY, labelW, 22);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(lineLabel, boxX + 9, boxY + 15);
+    }
     ctx.restore();
   }
 
@@ -155,7 +194,9 @@ export function drawVisionOverlays({
       if (!trail || trail.length < 2) continue;
       ctx.strokeStyle = box.counted
         ? 'rgba(16, 185, 129, 0.65)'
-        : 'rgba(239, 68, 68, 0.65)';
+        : box.confirmed
+          ? 'rgba(239, 68, 68, 0.65)'
+          : 'rgba(245, 158, 11, 0.55)';
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let i = 0; i < trail.length; i++) {
@@ -169,26 +210,36 @@ export function drawVisionOverlays({
     ctx.restore();
   }
 
-  // 4. Tracked Bounding Boxes + Persistent IDs
+  // 4. Tracked Bounding Boxes + Persistent IDs & Crossing Direction
   if (options.showBoxes) {
     ctx.save();
     ctx.font = '600 14px "IBM Plex Mono", monospace';
     for (const box of boxes) {
       const drawY = box.y + roiY1;
-      const color = box.counted ? '#10B981' : '#EF4444';
+      const color = box.counted
+        ? '#10B981'
+        : box.confirmed
+          ? '#EF4444'
+          : '#F59E0B';
 
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = box.confirmed ? 2.5 : 1.75;
+      if (!box.confirmed) {
+        ctx.setLineDash([5, 4]);
+      } else {
+        ctx.setLineDash([]);
+      }
       ctx.strokeRect(box.x, drawY, box.w, box.h);
+      ctx.setLineDash([]);
 
-      // Centroid crosshair
+      // Centroid marker
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.arc(box.cx, box.cy, 3.5, 0, Math.PI * 2);
       ctx.fill();
 
-      // ID tag directly above box
-      const label = `#${box.id}`;
+      // ID + optional crossing direction arrow
+      const label = `#${box.id}${directionArrow(box.crossingDirection)}`;
       const textWidth = ctx.measureText(label).width;
       const tagY = Math.max(4, drawY - 22);
       ctx.fillStyle = color;
@@ -199,14 +250,14 @@ export function drawVisionOverlays({
     ctx.restore();
   }
 
-  // 5. Optional classic OpenCV-style HUD Overlay (ported from utils/ui_draw.py)
+  // 5. Optional Canvas HUD Overlay
   if (options.showCanvasHud) {
     ctx.save();
-    ctx.fillStyle = 'rgba(11, 15, 23, 0.84)';
-    ctx.fillRect(16, 16, 252, 108);
+    ctx.fillStyle = 'rgba(11, 15, 23, 0.86)';
+    ctx.fillRect(16, 16, 268, 126);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(16, 16, 252, 108);
+    ctx.strokeRect(16, 16, 268, 126);
 
     const stateLabel =
       appState === AppState.Running
@@ -217,15 +268,18 @@ export function drawVisionOverlays({
 
     ctx.font = '500 13px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#94A3B8';
-    ctx.fillText(`MODE: ${mode}  ·  ${stateLabel}`, 28, 40);
+    ctx.fillText(`MODE: ${mode}  ·  ${stateLabel}`, 28, 39);
 
-    ctx.font = '600 26px "IBM Plex Mono", monospace';
+    ctx.font = '600 25px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#10B981';
-    ctx.fillText(`Count: ${vehicleCount}`, 28, 76);
+    ctx.fillText(`Count: ${vehicleCount}`, 28, 72);
 
-    ctx.font = '500 14px "IBM Plex Mono", monospace';
+    ctx.font = '500 13px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#38BDF8';
-    ctx.fillText(`Density: ${avgDensity.toFixed(4)}`, 28, 104);
+    ctx.fillText(`Occupancy: ${avgRoadOccupancyPct.toFixed(1)}% ROI`, 28, 99);
+
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillText(`Motion Idx: ${avgMotionIndex.toFixed(3)}`, 28, 123);
     ctx.restore();
   }
 }
