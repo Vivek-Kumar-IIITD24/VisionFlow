@@ -27,6 +27,8 @@ export interface ComparisonRunRecord {
   negativeDirectionCount: number;
   classCounts: Record<VehicleClassName, number>;
   avgRoadOccupancyPct: number | null;
+  syncStatus?: 'local' | 'pending' | 'saved' | 'error';
+  backendRunId?: string;
 }
 
 function escapeCsv(val: string | number | null): string {

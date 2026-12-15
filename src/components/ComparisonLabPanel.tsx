@@ -504,45 +504,68 @@ export const ComparisonLabPanel: React.FC<ComparisonLabPanelProps> = ({
                 <th className="px-3 py-2 text-right font-medium">FPS</th>
                 <th className="px-3 py-2 text-right font-medium">Avg ms</th>
                 <th className="px-3 py-2 text-right font-medium">Counted</th>
+                <th className="px-3 py-2 font-medium">Sync</th>
                 <th className="px-4 py-2 text-right font-medium">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
-              {runs.map((run) => (
-                <tr key={run.id} className="hover:bg-slate-800/40">
-                  <td className="px-4 py-2 font-semibold text-slate-100">
-                    {run.method === 'yolox' ? 'YOLOX AI' : 'Classical CV'}
-                  </td>
-                  <td className="px-3 py-2 font-sans text-slate-300">
-                    {run.sourceLabel}
-                  </td>
-                  <td className="px-3 py-2 text-slate-400">
-                    {run.executionProvider.toUpperCase()}
-                  </td>
-                  <td className="px-3 py-2 text-right text-slate-300">
-                    {run.framesProcessed}
-                  </td>
-                  <td className="px-3 py-2 text-right text-emerald-300">
-                    {run.processingFps.toFixed(1)}
-                  </td>
-                  <td className="px-3 py-2 text-right text-slate-200">
-                    {run.avgFramePipelineMs.toFixed(1)}
-                  </td>
-                  <td className="px-3 py-2 text-right text-sky-300">
-                    {run.totalCounted}
-                  </td>
-                  <td className="px-4 py-2 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onDeleteRun(run.id)}
-                      aria-label={`Delete run ${run.id}`}
-                      className="text-slate-400 hover:text-red-300"
-                    >
-                      Remove
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {runs.map((run) => {
+                const syncState = run.syncStatus ?? 'local';
+                const syncStyle =
+                  syncState === 'saved'
+                    ? 'text-emerald-300'
+                    : syncState === 'pending'
+                      ? 'text-amber-300'
+                      : syncState === 'error'
+                        ? 'text-red-300'
+                        : 'text-slate-400';
+                const syncLabel =
+                  syncState === 'saved'
+                    ? 'Saved'
+                    : syncState === 'pending'
+                      ? 'Pending'
+                      : syncState === 'error'
+                        ? 'Error'
+                        : 'Local';
+                return (
+                  <tr key={run.id} className="hover:bg-slate-800/40">
+                    <td className="px-4 py-2 font-semibold text-slate-100">
+                      {run.method === 'yolox' ? 'YOLOX AI' : 'Classical CV'}
+                    </td>
+                    <td className="px-3 py-2 font-sans text-slate-300">
+                      {run.sourceLabel}
+                    </td>
+                    <td className="px-3 py-2 text-slate-400">
+                      {run.executionProvider.toUpperCase()}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-300">
+                      {run.framesProcessed}
+                    </td>
+                    <td className="px-3 py-2 text-right text-emerald-300">
+                      {run.processingFps.toFixed(1)}
+                    </td>
+                    <td className="px-3 py-2 text-right text-slate-200">
+                      {run.avgFramePipelineMs.toFixed(1)}
+                    </td>
+                    <td className="px-3 py-2 text-right text-sky-300">
+                      {run.totalCounted}
+                    </td>
+                    <td className={`px-3 py-2 font-sans text-[11px] ${syncStyle}`}>
+                      {syncLabel}
+                    </td>
+                    <td className="px-4 py-2 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRun(run.id)}
+                        aria-label={`Delete run ${run.id}`}
+                        className="text-slate-400 hover:text-red-300"
+                      >
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

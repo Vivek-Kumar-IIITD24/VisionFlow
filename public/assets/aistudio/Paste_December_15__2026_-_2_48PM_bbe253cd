@@ -1,0 +1,1463 @@
+# VISIONFLOW 2.0 — PHASE 3
+# PRODUCTION BACKEND, DATABASE, DOCKER, CI/CD & AUTOMATED DEPLOYMENT
+
+Act as a senior full-stack software architect, Python backend engineer, database engineer, DevOps engineer, cloud deployment engineer, and security-focused software engineer.
+
+Your task is to evolve my existing VisionFlow project into a properly structured, production-deployable full-stack application.
+
+This is Phase 3 of VisionFlow 2.0.
+
+Do not create a new project.
+
+Do not replace the existing React application.
+
+Do not remove, simplify, or damage any existing computer vision functionality.
+
+Build directly on the current GitHub repository and preserve the existing architecture wherever possible.
+
+The final result must be a working application with a React frontend, FastAPI backend, PostgreSQL database, Docker-based local development, automated testing, and deployment configuration for Vercel and Render.
+
+Most importantly, the application must continue working even when the backend is unavailable.
+
+---
+
+# 1. EXISTING PROJECT — READ BEFORE CHANGING ANYTHING
+
+GitHub repository:
+
+https://github.com/Vivek-Kumar-IIITD24/VisionFlow
+
+Project name: VisionFlow
+
+Latest known Phase 2 commit:
+
+5321e4f16c96713abff55034be7c604085b7702a
+
+Current technology:
+
+- React 19
+- TypeScript
+- Vite
+- Tailwind CSS
+- HTML5 Canvas
+- Lucide React
+- ONNX Runtime Web
+- YOLOX-Tiny ONNX
+
+Existing architecture:
+
+VisionFlow currently runs its computer vision processing inside the user's browser.
+
+It has two detection engines:
+
+**Method A — Classical Computer Vision**
+- Adaptive single-Gaussian background subtraction.
+- Shadow suppression.
+- Morphological operations.
+- Connected-component detection.
+- Hungarian assignment.
+- Multi-object tracking.
+- Directional line-crossing detection.
+- Motion Index and Road Occupancy.
+
+**Method B — YOLOX Deep Learning**
+- Pretrained YOLOX-Tiny ONNX model.
+- ONNX Runtime Web.
+- WebGPU execution when supported.
+- WASM CPU fallback.
+- SHA-256 model integrity verification.
+- Vehicle classification using COCO classes.
+- Bounding-box preprocessing and postprocessing.
+- Class-aware Non-Maximum Suppression.
+- Confidence-weighted track-class voting.
+- Class-wise directional counting.
+
+Both methods share the existing tracker and counting engine.
+
+The application also has:
+- Uploaded video as the default input.
+- Strictly opt-in webcam access.
+- Night Highway, Day Highway and Rush Hour synthetic samples.
+- Video validation.
+- Performance monitoring.
+- Event logging.
+- CSV export.
+- Comparison Lab.
+- Model lifecycle monitoring.
+- Responsive dashboard.
+
+Important existing files:
+
+src/App.tsx
+
+src/core/config.ts
+
+src/core/detector.ts
+
+src/core/tracker.ts
+
+src/core/hungarian.ts
+
+src/core/vehicleCounter.ts
+
+src/core/perfMonitor.ts
+
+src/core/pipeline.test.ts
+
+src/core/comparisonLab.ts
+
+src/core/detection/VehicleDetector.ts
+
+src/core/detection/ClassicalVehicleDetector.ts
+
+src/core/detection/YOLOXVehicleDetector.ts
+
+src/core/detection/modelManager.ts
+
+src/core/detection/modelManifest.ts
+
+src/core/detection/preprocessing.ts
+
+src/core/detection/postprocessing.ts
+
+src/components/ComparisonLabPanel.tsx
+
+src/components/InspectorSidebar.tsx
+
+src/components/MetricsBar.tsx
+
+src/components/PipelineControls.tsx
+
+README.md
+
+docs/yolox-integration.md
+
+docs/model-benchmark.md
+
+The existing deterministic computer vision and YOLOX test suite contains **23 tests**.
+
+Preserve all 23 existing tests.
+
+Before implementation, inspect the actual repository, latest commit, files, scripts, package manager, application state management, and current API boundaries. Do not rely only on this description if the repository contains newer changes.
+
+---
+
+# 2. PHASE 3 OBJECTIVE
+
+Transform VisionFlow from a browser-only application into a full-stack application with the following architecture:
+
+React + TypeScript + Vite Frontend
+             |
+             | REST API / HTTPS
+             |
+Python FastAPI Backend
+             |
+             | SQLAlchemy
+             |
+PostgreSQL Database
+
+Deployment architecture:
+
+Frontend: Vercel
+
+Backend: Render
+
+Database: PostgreSQL managed database
+
+Development environment: Docker Compose
+
+Continuous Integration: GitHub Actions
+
+Continuous Deployment: Native GitHub integrations with Vercel and Render.
+
+The architecture must remain modular and maintainable.
+
+The browser remains responsible for:
+- Video loading.
+- Webcam access.
+- Frame extraction.
+- Classical CV processing.
+- YOLOX model loading.
+- ONNX inference.
+- Preprocessing and postprocessing.
+- Tracking.
+- Directional counting.
+- Real-time canvas rendering.
+- Local performance monitoring.
+
+The backend becomes responsible for:
+- Persistent analysis sessions.
+- Vehicle crossing event storage.
+- Comparison run storage.
+- Historical analytics retrieval.
+- Session summaries.
+- Database management.
+- API validation.
+- Health checks.
+- Backend observability.
+
+**Critical architecture decision:**
+
+Do not move YOLOX inference or video-frame processing to the backend during Phase 3.
+
+Do not upload users' video files, webcam streams, screenshots, or raw frames to the server.
+
+Only send the structured metadata and analytics explicitly required for persistence.
+
+This preserves the current lightweight browser-based inference architecture and avoids unnecessary bandwidth, storage and server-compute requirements.
+
+---
+
+# 3. BACKEND TECHNOLOGY STACK
+
+Create a Python backend inside a new `backend/` directory.
+
+Use:
+
+- Python 3.12.
+- FastAPI.
+- Pydantic v2.
+- Pydantic Settings.
+- SQLAlchemy 2.x.
+- PostgreSQL.
+- asyncpg.
+- Alembic for database migrations.
+- Uvicorn ASGI server.
+- Pytest.
+- HTTPX for API tests.
+- Ruff for Python linting and formatting.
+
+Use compatible, pinned dependencies and a reproducible dependency installation process.
+
+Do not use deprecated FastAPI or SQLAlchemy patterns.
+
+Recommended backend structure:
+
+backend/
+│
+├── app/
+│   ├── main.py
+│   │
+│   ├── api/
+│   │   ├── router.py
+│   │   └── v1/
+│   │       ├── health.py
+│   │       ├── sessions.py
+│   │       ├── events.py
+│   │       ├── comparisons.py
+│   │       └── schemas/
+│   │
+│   ├── core/
+│   │   ├── config.py
+│   │   ├── security.py
+│   │   ├── logging.py
+│   │   └── exceptions.py
+│   │
+│   ├── database/
+│   │   ├── base.py
+│   │   ├── session.py
+│   │   └── models/
+│   │       ├── analysis_session.py
+│   │       ├── vehicle_event.py
+│   │       └── comparison_run.py
+│   │
+│   ├── services/
+│   │   ├── session_service.py
+│   │   ├── event_service.py
+│   │   └── comparison_service.py
+│   │
+│   └── schemas/
+│       ├── session.py
+│       ├── event.py
+│       └── comparison.py
+│
+├── migrations/
+│   ├── env.py
+│   └── versions/
+│
+├── tests/
+│   ├── conftest.py
+│   ├── test_health.py
+│   ├── test_sessions.py
+│   ├── test_events.py
+│   ├── test_comparisons.py
+│   └── test_security.py
+│
+├── Dockerfile
+├── requirements.txt
+├── requirements-dev.txt
+├── alembic.ini
+└── .dockerignore
+
+You may adjust the exact structure when technically justified, but maintain clear separation between API routes, schemas, database models, business logic, configuration and tests.
+
+---
+
+# 4. DATABASE DESIGN
+
+Use PostgreSQL as the main production database.
+
+Create three primary entities.
+
+## A. AnalysisSession
+
+Represents one continuous analysis run.
+
+Suggested fields:
+
+- id: UUID primary key.
+- session_token_hash: securely stored token hash.
+- source_type: upload, synthetic sample or webcam.
+- source_label: sanitized display label.
+- detector_method: classical or yolox.
+- model_name: nullable.
+- model_version: nullable.
+- execution_provider: nullable.
+- video_width.
+- video_height.
+- settings_json: selected analysis configuration.
+- started_at.
+- ended_at: nullable.
+- total_processed_frames.
+- total_detections.
+- total_counted.
+- positive_direction_count.
+- negative_direction_count.
+- average_processing_fps.
+- average_pipeline_latency_ms.
+- p95_pipeline_latency_ms.
+- estimated_dropped_frames.
+- average_road_occupancy_pct: nullable.
+- created_at.
+- updated_at.
+
+Use appropriate database types, validation, indexes and constraints.
+
+## B. VehicleEvent
+
+Represents a confirmed directional crossing event.
+
+Suggested fields:
+
+- id: UUID primary key.
+- session_id: foreign key.
+- client_event_id: UUID generated by the frontend.
+- track_id.
+- frame_index.
+- class_id: nullable.
+- class_name.
+- confidence: nullable.
+- source.
+- direction.
+- orientation.
+- crossing_polarity.
+- centroid_x.
+- centroid_y.
+- width.
+- height.
+- event_timestamp.
+- created_at.
+
+Add an idempotency constraint on:
+
+(session_id, client_event_id)
+
+This prevents duplicate records when the frontend retries failed requests.
+
+Do not store duplicate events when the same request is received more than once.
+
+Validate class names, confidence values, direction values, numerical ranges and timestamps.
+
+## C. ComparisonRun
+
+Represents an operational Comparison Lab run.
+
+Suggested fields:
+
+- id: UUID primary key.
+- session_id: nullable foreign key where appropriate.
+- method.
+- model_name.
+- execution_provider.
+- source_label.
+- video_resolution.
+- ROI configuration.
+- counting-line configuration.
+- frames_processed.
+- processing_fps.
+- average_pipeline_latency_ms.
+- p95_pipeline_latency_ms.
+- average_inference_ms: nullable.
+- model_initialization_ms: nullable.
+- estimated_dropped_frames.
+- total_detections.
+- total_counted.
+- directional_counts_json.
+- class_counts_json.
+- average_road_occupancy_pct: nullable.
+- recorded_at.
+- created_at.
+
+Use SQLAlchemy JSON-compatible types where appropriate.
+
+Do not assume PostgreSQL JSONB will automatically work with every test database. Keep the models portable enough for testing.
+
+Add Alembic migrations for all database tables, indexes, foreign keys and constraints.
+
+Do not create tables using an automatic `create_all()` call as a replacement for migrations in production.
+
+---
+
+# 5. API SECURITY AND SESSION OWNERSHIP
+
+This initial phase does not require user accounts, password login or OAuth.
+
+Instead, implement secure session-scoped access.
+
+When the frontend creates an analysis session:
+
+1. The backend generates a cryptographically random session access token.
+2. The backend stores only a secure hash of that token.
+3. The backend returns the session UUID and raw access token once.
+4. The frontend holds the token in session-scoped browser storage.
+5. Future requests send it using:
+
+Authorization: Bearer SESSION_TOKEN
+
+6. The backend hashes the supplied token and verifies ownership.
+
+Rules:
+
+- Never store raw session access tokens in PostgreSQL.
+- Never put tokens in URL query parameters.
+- Never log tokens.
+- Never expose session data through public enumeration endpoints.
+- Do not return the stored token hash.
+- Protect read, write and delete operations.
+- Use constant-time token comparison where appropriate.
+- Validate all incoming payloads with Pydantic.
+- Limit event batch size.
+- Reject oversized or malformed requests.
+- Use parameterized database access through SQLAlchemy.
+- Configure allowed CORS origins through environment variables.
+- Never use unrestricted wildcard CORS in production.
+- Do not hardcode secrets or production credentials.
+
+A user must not be able to retrieve or modify another user's session merely by guessing an identifier.
+
+Document the limitations of this anonymous session-token system. Do not pretend it provides full account-based authentication.
+
+A future authentication system can be a separate milestone.
+
+---
+
+# 6. REST API IMPLEMENTATION
+
+Create a versioned API under `/api/v1`.
+
+Implement the following endpoints.
+
+## Health endpoints
+
+GET /health/live
+
+Checks whether the backend process is alive.
+
+GET /health/ready
+
+Checks whether the backend can communicate with PostgreSQL.
+
+Return meaningful HTTP status codes.
+
+The readiness endpoint must not report success when the database is unavailable.
+
+## Analysis sessions
+
+POST /api/v1/sessions
+
+Creates a new analysis session.
+
+GET /api/v1/sessions/{session_id}
+
+Returns the authenticated session's metadata and summary.
+
+PATCH /api/v1/sessions/{session_id}
+
+Updates permitted session summary fields.
+
+POST /api/v1/sessions/{session_id}/complete
+
+Marks the session as completed and records its final statistics.
+
+DELETE /api/v1/sessions/{session_id}
+
+Deletes a session and its associated data, using the appropriate ownership check and database cascade behavior.
+
+## Vehicle events
+
+POST /api/v1/sessions/{session_id}/events/batch
+
+Accepts a batch of crossing events.
+
+Requirements:
+
+- Maximum 100 events per batch.
+- Validate every event.
+- Support idempotent client event identifiers.
+- Return accepted, duplicate and rejected counts.
+- Use a transaction.
+- Do not partially corrupt the database when an unexpected database failure occurs.
+
+GET /api/v1/sessions/{session_id}/events
+
+Returns paginated events for the authenticated session.
+
+Support useful filters, including class and direction, where practical.
+
+## Comparison Lab
+
+POST /api/v1/comparison-runs
+
+Persists an operational comparison run.
+
+GET /api/v1/sessions/{session_id}/comparison-runs
+
+Returns comparison runs belonging to the authenticated session.
+
+DELETE /api/v1/comparison-runs/{run_id}
+
+Deletes the corresponding run after verifying session ownership.
+
+## Analytics summary
+
+GET /api/v1/sessions/{session_id}/summary
+
+Returns:
+
+- Total counted vehicles.
+- Positive and negative direction totals.
+- Class-wise totals.
+- Direction-wise class totals.
+- Total detections.
+- Processing FPS.
+- Average and p95 pipeline latency.
+- Estimated dropped frames.
+- Model and execution-provider information.
+- Average road occupancy when available.
+- Session duration.
+
+The API must return explicit null/N/A semantics when a metric is not supported by the selected detector.
+
+Do not fabricate road occupancy for YOLOX.
+
+Keep response schemas documented and consistent.
+
+---
+
+# 7. FRONTEND-BACKEND INTEGRATION
+
+Integrate the backend into the existing React application without disrupting the current computer vision pipeline.
+
+Create a dedicated frontend service layer.
+
+Suggested structure:
+
+src/
+└── services/
+    ├── apiClient.ts
+    ├── sessionService.ts
+    ├── eventService.ts
+    ├── comparisonService.ts
+    └── sessionSyncManager.ts
+
+Use environment configuration:
+
+VITE_API_BASE_URL
+
+Example development value:
+
+http://localhost:8000
+
+Example production value:
+
+https://YOUR-RENDER-BACKEND.onrender.com
+
+Use `.env.example` for placeholders.
+
+Never put private backend secrets into frontend environment variables.
+
+Remember that Vite `VITE_*` variables are exposed in the browser.
+
+## A. Session lifecycle integration
+
+Inspect the existing playback, pause, restart, source-switch, detector-switch, seek and end-of-video lifecycle before integrating persistence.
+
+Create an appropriate backend analysis session when the user begins a real analysis run.
+
+Do not create sessions merely because the application loads.
+
+Keep a session across ordinary pause/resume operations.
+
+Handle reset, restart, source changes and detector changes consistently so that unrelated analytics are not mixed into one run.
+
+Ensure that multiple rapid user actions cannot create duplicate sessions.
+
+Do not block video processing while waiting for session creation.
+
+## B. Event synchronization
+
+When the local VehicleCounter produces a newly counted event:
+
+- Generate a stable client event UUID.
+- Add the event to the synchronization queue.
+- Batch events before sending them to the API.
+- Preserve the same event UUID when retrying.
+- Prevent duplicate submissions.
+- Keep local event display functional.
+- Do not make inference wait for network requests.
+
+Implement a sensible bounded retry strategy with exponential backoff.
+
+Handle:
+- Backend unavailable.
+- Network errors.
+- HTTP 401.
+- HTTP 404.
+- HTTP 429.
+- Validation errors.
+- Server errors.
+- Browser offline/online transitions.
+
+Provide a manual retry/sync mechanism.
+
+Do not retry permanent validation errors indefinitely.
+
+Use a small and bounded queue. Do not allow network failures to consume unlimited browser memory.
+
+A page-unload synchronization attempt may use best-effort browser mechanisms, but do not claim that it guarantees delivery.
+
+## C. Comparison Lab persistence
+
+Integrate existing `ComparisonRunRecord` objects with the backend.
+
+When a user records a run:
+
+- Preserve the existing local Comparison Lab behavior.
+- Attempt to save the run through the API.
+- Show whether it is local, pending synchronization or successfully saved.
+- Avoid duplicate database records during retries.
+- Keep CSV export working even without the backend.
+
+Do not remove existing chart calculations, operational findings or disclaimers.
+
+## D. Backend connection status
+
+Add a small, unobtrusive connection status indicator.
+
+Suggested states:
+
+- Connected.
+- Syncing.
+- Offline.
+- Sync pending.
+- Error.
+
+Avoid aggressive alerts or intrusive popups.
+
+Do not let API failures break:
+- Video playback.
+- Classical CV processing.
+- YOLOX inference.
+- Tracking.
+- Directional counting.
+- Canvas rendering.
+- Existing CSV exports.
+
+The application must remain useful in offline/local-only mode.
+
+## E. Persistence interface
+
+Provide a practical way to inspect saved session data for the current browser session.
+
+Show useful information such as:
+
+- Session date.
+- Source.
+- Detection method.
+- Processed frames.
+- Counted vehicles.
+- Class breakdown.
+- Performance metrics.
+- Persistence status.
+
+Use only session-token-authorized records.
+
+Do not create a public endpoint that returns everybody's sessions.
+
+Keep the history UI consistent with VisionFlow's existing design.
+
+---
+
+# 8. DOCKER AND LOCAL DEVELOPMENT
+
+Implement Docker-based development.
+
+Create:
+
+Dockerfile for the backend.
+
+Dockerfile or development container configuration for the frontend if needed.
+
+docker-compose.yml
+
+.dockerignore files.
+
+The local stack should support:
+
+- React frontend.
+- FastAPI backend.
+- PostgreSQL database.
+
+Expected local development ports:
+
+Frontend: 3000
+
+Backend: 8000
+
+PostgreSQL: 5432
+
+Suggested local command:
+
+docker compose up --build
+
+The application should be accessible at:
+
+http://localhost:3000
+
+Backend:
+
+http://localhost:8000
+
+API documentation during development:
+
+http://localhost:8000/docs
+
+The API documentation can be disabled or restricted in production through configuration.
+
+Docker requirements:
+
+- Use appropriate official base images.
+- Use non-root application users.
+- Avoid copying unnecessary files.
+- Keep image sizes sensible.
+- Use environment variables for configuration.
+- Provide health checks.
+- Persist PostgreSQL data using a named volume.
+- Ensure database readiness before starting dependent services.
+- Handle graceful shutdown.
+- Do not place credentials directly inside Dockerfiles.
+- Include an example environment file.
+
+Use Docker Compose health checks rather than relying only on container start order.
+
+Provide separate development and production behavior where necessary.
+
+The backend production container must listen on `0.0.0.0` and support the hosting provider's `PORT` environment variable.
+
+---
+
+# 9. GITHUB ACTIONS — CONTINUOUS INTEGRATION
+
+Create a real GitHub Actions workflow:
+
+.github/workflows/ci.yml
+
+Trigger on:
+
+- Pull requests targeting main.
+- Pushes to main.
+- Manual workflow dispatch.
+
+CI must validate both frontend and backend.
+
+## Frontend CI
+
+Use the project's selected package manager and lockfile.
+
+Run:
+
+1. Dependency installation using the committed lockfile.
+2. Existing computer vision and YOLOX tests.
+3. TypeScript type-check.
+4. Production build.
+
+Preserve all 23 existing tests.
+
+Do not report `tsc --noEmit` as ESLint.
+
+If the existing `npm run lint` script is still a TypeScript type-check, document that accurately. You may introduce a separate actual lint script if justified.
+
+## Backend CI
+
+Run:
+
+1. Python setup.
+2. Dependency installation.
+3. Ruff lint.
+4. Ruff formatting check.
+5. Pytest.
+6. Database integration/migration tests.
+
+Use a PostgreSQL service container for actual PostgreSQL integration tests where needed.
+
+Use a test database, not any production database.
+
+## CI QUALITY REQUIREMENTS
+
+- Pin GitHub Actions to stable versions.
+- Use minimal workflow permissions.
+- Do not expose secrets to pull requests from untrusted forks.
+- Fail the workflow on failed tests or builds.
+- Cache dependencies appropriately.
+- Keep workflow files understandable.
+- Avoid unnecessary parallel jobs that exhaust resources.
+
+The workflow must perform real checks, not just print success messages.
+
+---
+
+# 10. CONTINUOUS DEPLOYMENT CONFIGURATION
+
+The planned deployment architecture is:
+
+Frontend → Vercel
+
+Backend → Render
+
+Database → Managed PostgreSQL
+
+GitHub → Source of truth
+
+Push to main → Automated production deployment through native GitHub integrations.
+
+## A. Vercel frontend
+
+Prepare the repository for Vercel deployment.
+
+The frontend build should use:
+
+Build command: `npm run build`
+
+Output directory: `dist`
+
+Root directory: repository root.
+
+Configure SPA routing so that frontend routes load correctly after refresh.
+
+The frontend must use:
+
+VITE_API_BASE_URL
+
+as the production API base URL.
+
+Do not hardcode localhost in production.
+
+Do not assume that frontend environment variables can be changed without a new build.
+
+Document how to configure Vercel's production environment variables.
+
+## B. Render backend
+
+Prepare a deployment configuration for the FastAPI backend.
+
+Prefer Render's current official Docker or Blueprint deployment approach.
+
+Inspect the current official Render deployment documentation before creating provider-specific configuration files.
+
+Configure:
+
+- Backend Docker deployment.
+- Production `PORT`.
+- PostgreSQL connection string.
+- Allowed frontend origins.
+- Environment settings.
+- Database migrations.
+- Readiness health check.
+- Appropriate startup command.
+
+Ensure that database credentials are injected through the hosting platform and never committed to GitHub.
+
+Do not assume that the local database URL works in production.
+
+Support the connection-string formats supplied by the hosting provider.
+
+## C. PostgreSQL
+
+Document how to connect the managed PostgreSQL instance to the backend.
+
+Do not assume that a database can be created without user authorization.
+
+Do not automatically provision any paid resource.
+
+Make any plan, cost, region and billing choice explicit before deployment.
+
+## D. Automatic deployment after pushes
+
+The objective is:
+
+1. Developer pushes code to GitHub main.
+2. GitHub Actions validates the change.
+3. Vercel detects the GitHub update and deploys the frontend.
+4. Render detects the GitHub update and deploys the backend.
+5. Database migrations execute through the configured deployment process.
+6. Health checks verify that the backend becomes ready.
+
+Prefer native GitHub integrations for Vercel and Render.
+
+Do not implement duplicate deployment mechanisms that cause two deployments for the same commit.
+
+If a platform requires a token or deploy hook, document it as a manual environment configuration step. Do not invent credentials.
+
+Do not claim that the system is deployed until an actual deployment has been completed and verified.
+
+---
+
+# 11. DATABASE MIGRATION AND DEPLOYMENT SAFETY
+
+Create an Alembic migration workflow.
+
+Provide commands for:
+
+Creating a migration.
+
+Reviewing a migration.
+
+Applying migrations locally.
+
+Applying migrations during deployment.
+
+Requirements:
+
+- Never silently discard production data.
+- Never drop existing tables to fix a migration.
+- Avoid destructive migrations.
+- Use transactions where supported.
+- Ensure migrations are repeatable and versioned.
+- Do not run multiple competing migration processes simultaneously.
+- Document rollback considerations.
+- Keep migration execution separate from ordinary API startup.
+
+If a migration fails, the API must not report database readiness as successful.
+
+---
+
+# 12. OBSERVABILITY AND ERROR HANDLING
+
+Implement appropriate backend logging.
+
+Include:
+
+- Request method.
+- API route.
+- Response status.
+- Request duration.
+- Request ID or correlation ID.
+- Safe exception information.
+
+Never log:
+- Session access tokens.
+- Raw Authorization headers.
+- Secrets.
+- Uploaded personal information.
+
+Use consistent API error responses.
+
+Add:
+- Global exception handling.
+- Database error handling.
+- Request validation errors.
+- Connection failure handling.
+- Graceful application startup and shutdown.
+
+Avoid exposing full stack traces or sensitive configuration in production responses.
+
+Health checks must be lightweight.
+
+---
+
+# 13. FRONTEND DESIGN AND UX
+
+Preserve VisionFlow's existing professional dark dashboard.
+
+Do not redesign the entire interface.
+
+Extend it thoughtfully with:
+
+1. Backend connection indicator.
+2. Session synchronization state.
+3. Session persistence status.
+4. Saved session history view.
+5. Session detail view.
+6. Persisted Comparison Lab records.
+
+Use the existing components and styling conventions.
+
+Maintain responsive desktop and mobile layouts.
+
+Make loading, offline, error and empty states clear.
+
+Avoid unnecessary animations, excessive cards and decorative indicators.
+
+All statuses must correspond to actual application/backend states.
+
+Never display a fake green Connected indicator simply because the API URL is configured.
+
+---
+
+# 14. TESTING REQUIREMENTS
+
+Testing is a mandatory part of Phase 3.
+
+## Preserve all existing frontend tests
+
+The current 23 deterministic computer vision and YOLOX tests must remain intact and pass.
+
+Do not remove, weaken or rewrite unrelated Phase 1/Phase 2 assertions merely to make a test pass.
+
+## Add backend tests
+
+Test at least the following areas:
+
+### Health
+
+- Live endpoint.
+- Ready endpoint with database available.
+- Ready endpoint when database is unavailable.
+
+### Sessions
+
+- Create session.
+- Return session ID and token.
+- Store only token hash.
+- Retrieve authorized session.
+- Reject invalid token.
+- Reject access to another session.
+- Complete session.
+- Delete session.
+- Verify associated data cleanup.
+
+### Events
+
+- Save one event.
+- Save a batch.
+- Reject invalid payload.
+- Reject oversized batch.
+- Detect duplicate client event IDs.
+- Verify idempotency.
+- Verify class-wise storage.
+- Verify directional storage.
+- Verify unauthorized access rejection.
+
+### Comparison Lab
+
+- Save comparison run.
+- Retrieve authorized runs.
+- Reject invalid run data.
+- Prevent cross-session access.
+- Delete authorized run.
+
+### Database
+
+- Run migrations.
+- Verify constraints.
+- Verify foreign keys.
+- Verify indexes where practical.
+- Verify transaction rollback behavior.
+
+### Frontend integration
+
+Test the frontend synchronization service using mocked API responses.
+
+Cover:
+
+- Successful session creation.
+- Event batching.
+- Offline state.
+- Retry behavior.
+- Duplicate submission prevention.
+- Manual retry.
+- Backend failure without breaking local processing.
+
+Use deterministic tests.
+
+Do not use fake successful API responses in production code.
+
+---
+
+# 15. DOCUMENTATION
+
+Update the README to explain the complete full-stack architecture.
+
+Create:
+
+docs/backend-architecture.md
+
+docs/api-reference.md
+
+docs/database-design.md
+
+docs/docker-development.md
+
+docs/deployment-guide.md
+
+docs/ci-cd.md
+
+Document:
+
+- System architecture.
+- Data flow.
+- Database entities and relationships.
+- API endpoint contracts.
+- Session security.
+- Environment variables.
+- Local installation.
+- Docker Compose usage.
+- Database migrations.
+- Automated testing.
+- GitHub Actions.
+- Vercel deployment.
+- Render deployment.
+- PostgreSQL configuration.
+- Automatic deployment behavior.
+- Troubleshooting.
+- Offline/local-only behavior.
+- Data privacy and limitations.
+
+Include architecture diagrams using Mermaid where useful.
+
+Do not claim unavailable features.
+
+Clearly explain that:
+
+- Video processing remains browser-side.
+- YOLOX inference remains browser-side.
+- The backend stores structured analytics, not video.
+- Session access uses anonymous session-scoped tokens, not user accounts.
+- Comparison Lab is still an operational comparison, not a ground-truth accuracy benchmark.
+
+Update the project structure in the README to match the actual repository.
+
+---
+
+# 16. PROJECT ENGINEERING QUALITY
+
+Follow these principles throughout implementation:
+
+1. Preserve existing working functionality.
+2. Keep frontend and backend responsibilities clearly separated.
+3. Use typed API contracts.
+4. Validate requests at both frontend and backend boundaries.
+5. Use database transactions.
+6. Make event ingestion idempotent.
+7. Do not block video processing on network calls.
+8. Keep configuration environment-based.
+9. Keep production secrets out of source control.
+10. Avoid unnecessary dependencies.
+11. Avoid duplicated business logic.
+12. Write meaningful tests.
+13. Keep modules reasonably sized.
+14. Avoid large monolithic files.
+15. Use meaningful names.
+16. Document architectural decisions.
+17. Never fabricate benchmarks or test results.
+
+Do not make unrelated changes to the existing CV algorithms.
+
+Do not replace the Hungarian tracker.
+
+Do not modify the YOLOX model's preprocessing, inference or postprocessing unless a real bug is found and independently justified.
+
+Do not weaken model checksum verification.
+
+Do not commit model weights to GitHub.
+
+Do not change the webcam permission behavior.
+
+Do not remove the built-in sample scenarios.
+
+Do not remove CSV export.
+
+Do not remove the Comparison Lab disclaimer.
+
+---
+
+# 17. PACKAGE MANAGER CONSISTENCY
+
+Inspect the current package files before making dependency changes.
+
+The README currently uses npm commands, while the repository may contain a Bun lockfile.
+
+Choose one package manager and standardize the project.
+
+Preferred choice: npm.
+
+If npm is selected:
+
+- Generate a valid `package-lock.json`.
+- Use `npm ci` in GitHub Actions.
+- Ensure local installation works.
+- Update documentation.
+- Remove the conflicting Bun lockfile only after verifying npm dependency resolution.
+
+Do not leave multiple inconsistent lockfiles.
+
+For the Python backend, use pinned dependency versions and a reproducible installation process.
+
+---
+
+# 18. IMPLEMENTATION ORDER
+
+Execute the work in the following order. Do not skip verification between stages.
+
+## Stage 0 — Repository audit
+
+- Inspect the latest GitHub state.
+- Inspect all existing frontend files.
+- Inspect package scripts and lockfiles.
+- Identify where sessions, events and comparison runs currently live.
+- Identify appropriate integration points.
+- Produce a concise implementation plan.
+- Do not overwrite existing files without understanding their current responsibilities.
+
+Use a feature branch named:
+
+feature/production-backend-deployment
+
+If the current environment cannot create or switch Git branches, do not claim that a branch was created. Report the limitation honestly and avoid falsely describing a main-branch change as a feature-branch change.
+
+## Stage 1 — Backend foundation
+
+- Create FastAPI application.
+- Configure environment settings.
+- Configure SQLAlchemy.
+- Connect PostgreSQL.
+- Add database models.
+- Add Alembic.
+- Add health endpoints.
+- Add configuration examples.
+- Add initial backend tests.
+
+Run the backend tests before continuing.
+
+## Stage 2 — API and security
+
+- Implement session-scoped authorization.
+- Implement session endpoints.
+- Implement batch event endpoints.
+- Implement comparison endpoints.
+- Implement summaries.
+- Add idempotency and database constraints.
+- Test authorization and data isolation.
+
+## Stage 3 — Frontend synchronization
+
+- Create typed API clients.
+- Add session lifecycle integration.
+- Add event batching.
+- Add retry and offline handling.
+- Persist comparison records.
+- Add connection and synchronization UI.
+- Verify that local CV and YOLOX processing remain fully functional without a backend.
+
+## Stage 4 — Docker
+
+- Add Dockerfiles.
+- Add Docker Compose.
+- Add PostgreSQL volume.
+- Add health checks.
+- Verify a complete local application startup.
+
+## Stage 5 — CI/CD
+
+- Add GitHub Actions.
+- Test frontend.
+- Test backend.
+- Run migrations against test PostgreSQL.
+- Run production frontend build.
+- Verify workflow syntax and triggers.
+
+## Stage 6 — Deployment preparation
+
+- Create Vercel configuration.
+- Prepare Render configuration.
+- Document managed PostgreSQL setup.
+- Add environment templates.
+- Document native GitHub deployment connections.
+- Verify the production build.
+
+Do not actually create paid hosting resources or deploy the application without explicit user authorization.
+
+## Stage 7 — Final verification
+
+Run all available checks.
+
+Frontend:
+
+npm ci
+
+npm run test
+
+npm run lint
+
+npm run build
+
+Backend:
+
+Run dependency installation.
+
+Run Ruff lint.
+
+Run Ruff formatting checks.
+
+Run all Pytest tests.
+
+Run Alembic migration checks.
+
+Docker:
+
+docker compose config
+
+docker compose up --build
+
+Verify that the frontend, API and database communicate correctly.
+
+Verify that the health endpoints return correct results.
+
+Verify that sessions and events are actually persisted in PostgreSQL.
+
+Verify offline fallback.
+
+Verify that webcam access remains strictly opt-in.
+
+Verify that Classical CV and YOLOX still work.
+
+Verify that the original 23 frontend tests still pass.
+
+If browser automation is available, perform desktop and mobile smoke tests. Otherwise, state that browser verification was not performed.
+
+---
+
+# 19. STRICT ACCEPTANCE CRITERIA
+
+Phase 3 is not complete unless the following conditions are met:
+
+[ ] Existing Phase 1 and Phase 2 functionality is preserved.
+
+[ ] All 23 existing frontend tests pass.
+
+[ ] FastAPI backend is implemented.
+
+[ ] PostgreSQL integration works.
+
+[ ] Database migrations are implemented.
+
+[ ] Analysis sessions are persisted.
+
+[ ] Vehicle crossing events are persisted.
+
+[ ] Comparison Lab runs are persisted.
+
+[ ] Session ownership and token security are implemented.
+
+[ ] Event ingestion is idempotent.
+
+[ ] Frontend can communicate with backend.
+
+[ ] Frontend remains usable when backend is unavailable.
+
+[ ] Synchronization does not block CV inference.
+
+[ ] Docker Compose starts the local stack.
+
+[ ] GitHub Actions validates frontend and backend.
+
+[ ] Vercel deployment configuration is prepared.
+
+[ ] Render deployment configuration is prepared.
+
+[ ] Production environment variables are documented.
+
+[ ] README and architecture documentation are updated.
+
+[ ] All automated tests pass.
+
+[ ] Production frontend build succeeds.
+
+[ ] Backend container builds successfully.
+
+[ ] No secrets are committed.
+
+[ ] No fake deployments, tests, metrics or successful health states are reported.
+
+Do not declare completion merely because files have been created.
+
+---
+
+# 20. FINAL REPORT
+
+At the end, provide a structured engineering report containing:
+
+1. Overall implementation status.
+2. New files created.
+3. Existing files modified.
+4. Final system architecture.
+5. Database schema and relationships.
+6. API endpoint list.
+7. Authentication/session security design.
+8. Frontend integration details.
+9. Docker implementation.
+10. GitHub Actions workflows.
+11. Deployment configuration.
+12. Frontend test results.
+13. Backend test results.
+14. Database migration verification.
+15. Production build results.
+16. Docker verification.
+17. Browser verification.
+18. Known limitations.
+19. Required manual hosting configuration.
+20. Exact commands to run locally.
+
+For every check, distinguish between:
+
+- Actually executed and passed.
+- Actually executed and failed.
+- Implemented but not executed.
+- Blocked by missing credentials or environment support.
+
+Never invent a successful test run.
+
+Never claim a real deployment without a verified deployment URL and successful health check.
+
+---
+
+# FINAL ENGINEERING DIRECTIVE
+
+Build VisionFlow as a maintainable full-stack engineering project, not merely a frontend with a decorative backend.
+
+The existing browser-side Classical CV and YOLOX pipelines are the core of this project and must remain intact.
+
+The backend must add genuine value through secure analytics persistence, historical records, session management and reliable API infrastructure.
+
+The finished application should be suitable for:
+
+- A serious software engineering portfolio.
+- Demonstrating full-stack development.
+- Demonstrating computer vision and browser-based ML.
+- Demonstrating database design and API engineering.
+- Demonstrating Docker and deployment skills.
+- Demonstrating automated testing and CI/CD.
+
+Prioritize correctness, security, maintainability and verifiable functionality over the number of files created.
+
+Start with Stage 0 repository audit, then implement the phases sequentially. Do not stop after producing a plan; execute the implementation and verification to the extent supported by the available environment.

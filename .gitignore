@@ -1,14 +1,32 @@
-# Dependencies & Build
+# Frontend Dependencies & Build
 node_modules/
 dist/
 .playwright-cli/
 
-# Videos
+# Python Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Videos & Local Model Weights
 *.mp4
 *.avi
 *.mov
 *.webm
+*.onnx
 
-# Environment
+# Environment Secrets
 .env
-.env.local
+.env.*
+!.env.example
+!.env.docker.example
+backend/.env
+backend/.env.*
+!backend/.env.example

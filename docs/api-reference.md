@@ -1,0 +1,145 @@
+# VisionFlow 2.0 — REST API Reference (`/api/v1`)
+
+All JSON API endpoints are versioned under `/api/v1`, with lightweight operational health endpoints at `/health/live` and `/health/ready`.
+
+Interactive Swagger UI (`/docs`) and OpenAPI JSON (`/openapi.json`) are enabled automatically in `development` and **disabled by default when `ENVIRONMENT=production`**.
+
+---
+
+## 1. Conventions & Error Envelope
+
+- **Authentication**: All session-owned routes require `Authorization: Bearer <SESSION_TOKEN>`. Never pass tokens in URL query strings.
+- **Correlation Header**: Every response includes `X-Request-ID`.
+- **Request Body Limit**: Payloads exceeding `MAX_REQUEST_BODY_BYTES` (default `524,288` bytes) return `413 Payload Too Large`.
+- **Null / N/A Semantics**:
+  - For `detector_method: "yolox"`, `average_road_occupancy_pct` is always `null` (road occupancy is computed from foreground segmentation masks in Classical CV only).
+  - For `detector_method: "classical"`, `average_inference_ms` and per-event `confidence` / `class_id` are always `null`.
+
+### Standard Error Response
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Request payload failed validation.",
+    "request_id": "9f6490a4-f1a7-4f8b-908a-7ab26d27a78e",
+    "details": []
+  }
+}
+```
+
+---
+
+## 2. Health Endpoints
+
+### `GET /health/live`
+Confirms the FastAPI process is running. Always returns `200 OK` when responsive.
+
+### `GET /health/ready`
+Executes `SELECT 1` against PostgreSQL.
+- **`200 OK`**: `{"status": "ready", "database": "connected", ...}`
+- **`503 Service Unavailable`**: `{"status": "not_ready", "database": "unavailable", ...}`
+
+---
+
+## 3. Analysis Session Endpoints
+
+### `POST /api/v1/sessions`
+Creates a new analysis session and returns the raw `access_token` **once**.
+
+**Request Body**:
+```json
+{
+  "source_type": "upload",
+  "source_label": "highway_clip.mp4",
+  "detector_method": "yolox",
+  "model_name": "YOLOX-Tiny",
+  "model_version": "416x416",
+  "execution_provider": "wasm",
+  "video_width": 1280,
+  "video_height": 720,
+  "settings_json": { "lineOrientation": "horizontal", "lineRatio": 0.6 }
+}
+```
+
+**Response (`201 Created`)**:
+```json
+{
+  "session": { "id": "uuid", "detector_method": "yolox", "average_road_occupancy_pct": null, ... },
+  "access_token": "<cryptographically-random-bearer-token>",
+  "token_type": "bearer"
+}
+```
+
+### `GET /api/v1/sessions/{session_id}`
+*Auth required (`Bearer`)* — Returns session metadata and summary metrics (`200 OK`). Returns `401` if header is missing/malformed, `403` if token does not own the session, `404` if not found.
+
+### `PATCH /api/v1/sessions/{session_id}`
+*Auth required (`Bearer`)* — Updates permitted progress metrics (`total_processed_frames`, `total_detections`, `total_counted`, `positive_direction_count`, `negative_direction_count`, `average_processing_fps`, `average_pipeline_latency_ms`, `p95_pipeline_latency_ms`, `estimated_dropped_frames`, `average_road_occupancy_pct`, `execution_provider`, `settings_json`).
+
+### `POST /api/v1/sessions/{session_id}/complete`
+*Auth required (`Bearer`)* — Persists final statistics and stamps `ended_at`.
+
+### `DELETE /api/v1/sessions/{session_id}`
+*Auth required (`Bearer`)* — Deletes the session and cascades deletion to all associated `vehicle_events` and `comparison_runs` (`204 No Content`).
+
+### `GET /api/v1/sessions/{session_id}/summary`
+*Auth required (`Bearer`)* — Returns aggregated totals, directional counts, `class_counts`, `directional_class_counts`, performance metrics, `road_occupancy_supported`, `average_road_occupancy_pct`, and `duration_seconds`.
+
+---
+
+## 4. Vehicle Crossing Event Endpoints
+
+### `POST /api/v1/sessions/{session_id}/events/batch`
+*Auth required (`Bearer`)* — Idempotently ingests `1` to `100` confirmed crossing events inside a single database transaction.
+
+**Request Body**:
+```json
+{
+  "events": [
+    {
+      "client_event_id": "550e8400-e29b-41d4-a716-446655440000",
+      "track_id": 4,
+      "frame_index": 122,
+      "class_id": 2,
+      "class_name": "Car",
+      "confidence": 0.874,
+      "source": "yolox",
+      "direction": "down",
+      "orientation": "horizontal",
+      "crossing_polarity": "negative_to_positive",
+      "centroid_x": 540.2,
+      "centroid_y": 433.0,
+      "width": 112.5,
+      "height": 68.0,
+      "event_timestamp": "2026-12-15T14:30:00Z"
+    }
+  ]
+}
+```
+
+**Response (`200 OK`)**:
+```json
+{
+  "accepted": 1,
+  "duplicate": 0,
+  "rejected": 0,
+  "session_id": "uuid"
+}
+```
+
+### `GET /api/v1/sessions/{session_id}/events`
+*Auth required (`Bearer`)* — Paginated event retrieval.
+- Query params: `class_name` (`Car|Truck|Bus|Motorcycle|Bicycle|Moving Object`), `direction` (`down|up|right|left`), `limit` (`1..200`, default `50`), `offset` (`0..100000`, default `0`).
+
+---
+
+## 5. Comparison Lab Endpoints
+
+### `POST /api/v1/comparison-runs`
+*Auth required (`Bearer` owning `session_id`)* — Persists an operational Comparison Lab snapshot idempotently on `(session_id, client_run_id)`. Returns `201 Created` on first insert, `200 OK` on idempotent retry.
+
+### `GET /api/v1/sessions/{session_id}/comparison-runs`
+*Auth required (`Bearer`)* — Returns all comparison runs owned by the authenticated session.
+
+### `DELETE /api/v1/comparison-runs/{run_id}`
+*Auth required (`Bearer` owning the run's parent session)* — Deletes the comparison run (`204 No Content`). Cross-session delete attempts return `403 Forbidden`.

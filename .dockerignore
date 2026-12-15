@@ -1,0 +1,12 @@
+node_modules/
+dist/
+backend/
+.git/
+.github/
+.playwright-cli/
+.aistudio/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

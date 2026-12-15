@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/core/pipeline.test.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/core/pipeline.test.ts src/services/sessionSyncManager.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

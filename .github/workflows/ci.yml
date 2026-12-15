@@ -1,0 +1,100 @@
+name: VisionFlow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visionflow-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend Tests, Type-Check & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies (locked)
+        run: npm ci
+
+      - name: Run computer vision, YOLOX & sync unit tests
+        run: npm run test
+
+      - name: Run TypeScript type-check (tsc --noEmit)
+        run: npm run typecheck
+
+      - name: Build production frontend bundle
+        env:
+          VITE_API_BASE_URL: ""
+        run: npm run build
+
+  backend:
+    name: Backend Lint, Format, Migrations & PostgreSQL Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: visionflow_test
+          POSTGRES_PASSWORD: visionflow_test_password
+          POSTGRES_DB: visionflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U visionflow_test -d visionflow_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Ruff lint
+        working-directory: backend
+        run: ruff check .
+
+      - name: Check Ruff formatting
+        working-directory: backend
+        run: ruff format --check .
+
+      - name: Run Alembic migrations against PostgreSQL test database
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg2://visionflow_test:visionflow_test_password@127.0.0.1:5432/visionflow_test
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Run Pytest suite against PostgreSQL
+        working-directory: backend
+        env:
+          PYTHONPATH: .
+          TEST_DATABASE_URL: postgresql+asyncpg://visionflow_test:visionflow_test_password@127.0.0.1:5432/visionflow_test
+        run: pytest -v tests

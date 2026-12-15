@@ -77,6 +77,14 @@ import { PipelineControls } from './components/PipelineControls';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { ViewportPromptOverlay } from './components/ViewportPromptOverlay';
 import { ComparisonLabPanel } from './components/ComparisonLabPanel';
+import { SessionHistoryPanel } from './components/SessionHistoryPanel';
+import {
+  SessionSyncManager,
+  type SessionStatsSnapshot,
+  type StartSessionInput,
+  type SyncStateSnapshot,
+} from './services/sessionSyncManager';
+import type { BackendSourceType } from './services/sessionService';
 
 const TARGET_FPS = 30;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
@@ -108,6 +116,12 @@ const INITIAL_MODEL_STATE: ModelStateSnapshot = {
   errorMessage: null,
   providerNote: null,
 };
+
+function toBackendSourceType(sourceId: VideoSourceId): BackendSourceType {
+  if (sourceId === 'upload') return 'upload';
+  if (sourceId === 'webcam') return 'webcam';
+  return 'synthetic_sample';
+}
 
 function getSourceDisplayName(
   sourceId: VideoSourceId,
@@ -184,6 +198,11 @@ export function App() {
 
   const [comparisonRuns, setComparisonRuns] = useState<ComparisonRunRecord[]>([]);
   const [justRecordedNotice, setJustRecordedNotice] = useState<boolean>(false);
+
+  const syncManagerRef = useRef<SessionSyncManager>(new SessionSyncManager());
+  const [syncState, setSyncState] = useState<SyncStateSnapshot>(() =>
+    syncManagerRef.current.getSnapshot(),
+  );
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('parameters');
   const [activeNav, setActiveNav] = useState<TopBarSection>('live');
@@ -262,6 +281,21 @@ export function App() {
   const inferenceInFlightRef = useRef<boolean>(false);
   const runGenerationRef = useRef<number>(0);
   const yoloxTickCounterRef = useRef<number>(0);
+  const uploadedFileNameRef = useRef<string | null>(uploadedFileName);
+  const modelStateRef = useRef<ModelStateSnapshot>(modelState);
+  const videoInputStateRef = useRef<VideoInputState>(videoInputState);
+
+  useEffect(() => {
+    uploadedFileNameRef.current = uploadedFileName;
+  }, [uploadedFileName]);
+
+  useEffect(() => {
+    modelStateRef.current = modelState;
+  }, [modelState]);
+
+  useEffect(() => {
+    videoInputStateRef.current = videoInputState;
+  }, [videoInputState]);
 
   // Keep refs synced with latest React state
   useEffect(() => {
@@ -297,6 +331,113 @@ export function App() {
     return () => {
       unsubscribe();
       void detector.dispose();
+    };
+  }, []);
+
+  // Subscribe to backend SessionSyncManager, probe health, and handle online/offline transitions
+  useEffect(() => {
+    const manager = syncManagerRef.current;
+    const unsubSync = manager.subscribe((snap) => {
+      setSyncState(snap);
+    });
+    const unsubComp = manager.subscribeComparisonStatus(
+      (clientRunId, status, backendRunId) => {
+        setComparisonRuns((prev) =>
+          prev.map((run) =>
+            run.id === clientRunId
+              ? {
+                  ...run,
+                  syncStatus: status,
+                  backendRunId: backendRunId ?? run.backendRunId,
+                }
+              : run,
+          ),
+        );
+      },
+    );
+
+    void manager.checkConnection();
+
+    const handleOnline = () => {
+      void manager.retrySync();
+    };
+    const handleOffline = () => {
+      void manager.checkConnection();
+    };
+    const handlePageHide = () => {
+      manager.flushBestEffortOnUnload();
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handlePageHide);
+      unsubSync();
+      unsubComp();
+      manager.dispose();
+    };
+  }, []);
+
+  const buildStartSessionInput = useCallback((): StartSessionInput => {
+    const isYolox = detectionMethodRef.current === 'yolox';
+    const curSource = sourceIdRef.current;
+    const curModel = modelStateRef.current;
+    const curSettings = settingsRef.current;
+    const meta = videoInputStateRef.current.metadata;
+    const width =
+      curSource === 'upload' && meta?.validDimensions ? meta.width : PROCESS_WIDTH;
+    const height =
+      curSource === 'upload' && meta?.validDimensions ? meta.height : PROCESS_HEIGHT;
+
+    return {
+      sourceType: toBackendSourceType(curSource),
+      sourceLabel: getSourceDisplayName(curSource, uploadedFileNameRef.current),
+      detectorMethod: detectionMethodRef.current,
+      modelName: isYolox ? curModel.modelName : 'Adaptive Single-Gaussian',
+      modelVersion: isYolox
+        ? `${curModel.inputWidth}x${curModel.inputHeight}`
+        : 'phase-1-cv',
+      executionProvider: isYolox
+        ? (curModel.activeProvider ?? 'unloaded')
+        : 'canvas-cpu',
+      videoWidth: width,
+      videoHeight: height,
+      settingsJson: {
+        sceneMode: curSettings.mode,
+        roiStart: curSettings.roiStart,
+        roiEnd: curSettings.roiEnd,
+        lineOrientation: curSettings.lineOrientation,
+        lineRatio: curSettings.lineRatio,
+        confidenceThreshold: isYolox
+          ? yoloxConfigRef.current.confidenceThreshold
+          : null,
+        nmsIouThreshold: isYolox ? yoloxConfigRef.current.nmsIouThreshold : null,
+      },
+    };
+  }, []);
+
+  const buildCurrentSessionStats = useCallback((): SessionStatsSnapshot => {
+    const snap = perfMonitorRef.current.getSnapshot();
+    const isYolox = detectionMethodRef.current === 'yolox';
+    return {
+      executionProvider: isYolox
+        ? (modelStateRef.current.activeProvider ?? 'unloaded')
+        : 'canvas-cpu',
+      totalProcessedFrames: frameCountRef.current,
+      totalDetections: totalDetectionsRef.current,
+      totalCounted: counterRef.current.vehicleCount,
+      positiveDirectionCount: counterRef.current.positiveDirectionCount,
+      negativeDirectionCount: counterRef.current.negativeDirectionCount,
+      classCounts: { ...counterRef.current.classCounts },
+      averageProcessingFps: snap.processingFps,
+      averagePipelineLatencyMs: snap.avgFramePipelineMs,
+      p95PipelineLatencyMs: snap.p95FramePipelineMs,
+      estimatedDroppedFrames: snap.estimatedDroppedFrames,
+      averageRoadOccupancyPct: isYolox ? null : lastOccupancyRef.current,
     };
   }, []);
 
@@ -591,6 +732,16 @@ export function App() {
             setEvents((prev) =>
               [...evalResult.newlyCounted, ...prev].slice(0, 120),
             );
+            syncManagerRef.current.enqueueCountedEvents(evalResult.newlyCounted);
+          }
+          if (
+            evalResult.newlyCounted.length > 0 ||
+            frameCountRef.current % 15 === 0
+          ) {
+            syncManagerRef.current.updateActiveSessionStats(
+              buildCurrentSessionStats(),
+              frameCountRef.current % 60 === 0,
+            );
           }
         }
         return;
@@ -598,7 +749,12 @@ export function App() {
 
       paintDisplayCanvas();
     },
-    [buildCountingLineConfig, captureClassicalRgba, paintDisplayCanvas],
+    [
+      buildCountingLineConfig,
+      buildCurrentSessionStats,
+      captureClassicalRgba,
+      paintDisplayCanvas,
+    ],
   );
 
   /**
@@ -729,6 +885,16 @@ export function App() {
             setEvents((prev) =>
               [...evalResult.newlyCounted, ...prev].slice(0, 120),
             );
+            syncManagerRef.current.enqueueCountedEvents(evalResult.newlyCounted);
+          }
+          if (
+            evalResult.newlyCounted.length > 0 ||
+            frameCountRef.current % 15 === 0
+          ) {
+            syncManagerRef.current.updateActiveSessionStats(
+              buildCurrentSessionStats(),
+              frameCountRef.current % 30 === 0,
+            );
           }
         }
       } catch (err) {
@@ -744,7 +910,12 @@ export function App() {
         inferenceInFlightRef.current = false;
       }
     },
-    [buildCountingLineConfig, paintDisplayCanvas, renderSourceToFullCanvas],
+    [
+      buildCountingLineConfig,
+      buildCurrentSessionStats,
+      paintDisplayCanvas,
+      renderSourceToFullCanvas,
+    ],
   );
 
   /**
@@ -765,6 +936,12 @@ export function App() {
    */
   const resetPipelineState = useCallback(
     (nextState: AppState = AppState.Ready, reconfigureScene = true) => {
+      if (syncManagerRef.current.getActiveLocalSessionId()) {
+        void syncManagerRef.current.completeActiveSession(
+          buildCurrentSessionStats(),
+        );
+      }
+
       runGenerationRef.current += 1;
       yoloxTickCounterRef.current = 0;
 
@@ -849,7 +1026,12 @@ export function App() {
         clearDisplayCanvas();
       }
     },
-    [captureClassicalRgba, clearDisplayCanvas, paintDisplayCanvas],
+    [
+      buildCurrentSessionStats,
+      captureClassicalRgba,
+      clearDisplayCanvas,
+      paintDisplayCanvas,
+    ],
   );
 
   // Initial mount: stay in Uploaded Video default mode without touching camera permissions
@@ -1009,6 +1191,10 @@ export function App() {
     if (appState === AppState.Running) {
       setAppState(AppState.Paused);
       setVideoInputState((prev) => transitionVideoState(prev, { type: 'PAUSE' }));
+      syncManagerRef.current.updateActiveSessionStats(
+        buildCurrentSessionStats(),
+        true,
+      );
     } else {
       if (
         sourceId === 'upload' &&
@@ -1021,10 +1207,12 @@ export function App() {
         );
         resetPipelineState(AppState.Running, false);
         perfMonitorRef.current.markResumed();
+        syncManagerRef.current.ensureActiveSession(buildStartSessionInput());
         return;
       }
 
       perfMonitorRef.current.markResumed();
+      syncManagerRef.current.ensureActiveSession(buildStartSessionInput());
       setAppState(AppState.Running);
       setVideoInputState((prev) => transitionVideoState(prev, { type: 'PLAY' }));
     }
@@ -1060,6 +1248,7 @@ export function App() {
     setAppState(AppState.Paused);
     appStateRef.current = AppState.Paused;
     perfMonitorRef.current.markResumed();
+    syncManagerRef.current.ensureActiveSession(buildStartSessionInput());
 
     if (detectionMethodRef.current === 'classical') {
       processClassicalFrame(true, true);
@@ -1178,6 +1367,9 @@ export function App() {
         detectionMethodRef.current === 'classical' ||
         yoloxDetectorRef.current.isReady();
       const nextState = canAutoRun ? AppState.Running : AppState.Ready;
+      if (canAutoRun) {
+        syncManagerRef.current.ensureActiveSession(buildStartSessionInput());
+      }
       setAppState(nextState);
       appStateRef.current = nextState;
     } catch (err) {
@@ -1355,9 +1547,11 @@ export function App() {
       negativeDirectionCount: counterRef.current.negativeDirectionCount,
       classCounts: { ...counterRef.current.classCounts },
       avgRoadOccupancyPct: isYolox ? null : lastOccupancyRef.current,
+      syncStatus: syncState.backendConfigured ? 'pending' : 'local',
     };
 
     setComparisonRuns((prev) => [record, ...prev].slice(0, 20));
+    syncManagerRef.current.persistComparisonRun(record, buildStartSessionInput());
     setJustRecordedNotice(true);
     window.setTimeout(() => setJustRecordedNotice(false), 1800);
   };
@@ -1410,16 +1604,24 @@ export function App() {
         : 'ready';
 
   const isComparisonView = activeNav === 'comparison';
+  const isSessionsView = activeNav === 'sessions';
+  const pendingTotal =
+    syncState.pendingEventCount + syncState.pendingComparisonCount;
 
   return (
     <div
       data-state={stateName}
       data-detector={detectionMethod}
+      data-backend-status={syncState.connectionStatus}
       className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col"
     >
       <TopBar
         activeSection={activeNav}
         comparisonRunCount={comparisonRuns.length}
+        sessionCount={syncState.sessions.length}
+        connectionStatus={syncState.connectionStatus}
+        pendingCount={pendingTotal}
+        onRetrySync={() => void syncManagerRef.current.retrySync()}
         onSelectSection={handleSelectSection}
         onUploadFile={handleUploadFile}
       />
@@ -1457,17 +1659,45 @@ export function App() {
             onRecordCurrentRun={handleRecordComparisonRun}
             onStartMethodTest={handleStartMethodTestFromLab}
             onExportComparisonCsv={handleExportComparisonCsv}
-            onDeleteRun={(id) =>
-              setComparisonRuns((prev) => prev.filter((r) => r.id !== id))
-            }
+            onDeleteRun={(id) => {
+              const target = comparisonRuns.find((r) => r.id === id);
+              if (target?.backendRunId) {
+                void syncManagerRef.current.deletePersistedComparisonRun(
+                  target.backendRunId,
+                );
+              }
+              setComparisonRuns((prev) => prev.filter((r) => r.id !== id));
+            }}
             onClearRuns={() => setComparisonRuns([])}
           />
         )}
 
-        {/* Primary 2-Column Engineering Workspace (kept mounted when viewing Comparison Lab so video & canvases persist) */}
+        {/* Saved Session History & Detail Panel */}
+        {isSessionsView && (
+          <SessionHistoryPanel
+            connectionStatus={syncState.connectionStatus}
+            backendConfigured={syncState.backendConfigured}
+            pendingEventCount={syncState.pendingEventCount}
+            pendingComparisonCount={syncState.pendingComparisonCount}
+            lastSyncedAtIso={syncState.lastSyncedAtIso}
+            lastError={syncState.lastError}
+            sessions={syncState.sessions}
+            activeLocalSessionId={syncState.activeLocalSessionId}
+            onCheckConnection={() => void syncManagerRef.current.checkConnection()}
+            onRetrySync={() => void syncManagerRef.current.retrySync()}
+            onFetchSummary={(localId) =>
+              syncManagerRef.current.fetchSessionSummary(localId)
+            }
+            onDeleteSession={(localId) =>
+              syncManagerRef.current.deleteSession(localId)
+            }
+          />
+        )}
+
+        {/* Primary 2-Column Engineering Workspace (kept mounted when viewing Comparison Lab or Sessions so video & canvases persist) */}
         <div
           className={`${
-            isComparisonView ? 'hidden' : 'grid'
+            isComparisonView || isSessionsView ? 'hidden' : 'grid'
           } grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]`}
         >
           {/* Left Column: Live CV Canvas + Playback & Layer Controls */}
@@ -1553,6 +1783,9 @@ export function App() {
                     appStateRef.current = AppState.Paused;
                     setVideoInputState((prev) =>
                       transitionVideoState(prev, { type: 'ENDED' }),
+                    );
+                    void syncManagerRef.current.completeActiveSession(
+                      buildCurrentSessionStats(),
                     );
                   }
                 }}
