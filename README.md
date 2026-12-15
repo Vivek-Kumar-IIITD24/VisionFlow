@@ -12,7 +12,7 @@ A real-time browser-based computer vision traffic analytics application built wi
   - **Road Occupancy (%)**: Percentage of ROI pixels classified as foreground in the cleaned binary mask (`Free < 6%`, `Moderate 6–20%`, `Heavy ≥ 20%`).
   - **Motion Index**: Dimensionless rolling 10-frame spatial-temporal intensity-gradient normal-flow magnitude inside the ROI (explicitly **not** Farnebäck optical flow, and kept separate from Road Occupancy).
 - **Reliable Video Input & Optional Webcam (`videoValidator.ts`, `webcamState.ts`)**: Validates file size and format before creating Object URLs, extracts video metadata, handles corrupt streams / unsupported codecs, resets background & motion state on seek, supports clean end-of-video restart, revokes Object URLs on cleanup, and keeps webcam access strictly opt-in with clean track release.
-- **Measured Performance Instrumentation (`perfMonitor.ts`)**: Tracks actual per-frame Processing FPS, average processing latency (ms), p95 latency (ms), and frame drops.
+- **Frame Pipeline Latency & Performance Instrumentation (`perfMonitor.ts`)**: Tracks actual Processing FPS, full Frame Pipeline Latency (avg & p95 ms), estimated dropped frames, and per-stage timings (capture, detection, tracking, analytics, rendering).
 
 ## Project Structure
 

@@ -297,10 +297,90 @@ test('VehicleCounter prunes expired track memory and confirms pending tentative 
   );
   assert.equal(confirmed.vehicleCount, 1);
   assert.equal(counter.getTrackedMemorySize(), 1);
+  assert.equal(counter.countedIds.size, 1);
+  assert.equal(counter.countedDirections.size, 1);
 
-  // Track 7 disappears from active registry -> memory pruned cleanly
+  // Track 7 disappears from active registry -> all per-track collections cleaned, cumulative count preserved
   counter.evaluate([], roiY1, line, 4, 'DAY', new Set());
   assert.equal(counter.getTrackedMemorySize(), 0);
+  assert.equal(counter.countedIds.size, 0);
+  assert.equal(counter.countedDirections.size, 0);
+  assert.equal(counter.vehicleCount, 1);
+});
+
+test('VehicleCounter pruneExpiredTracks removes expired IDs from all per-track collections while preserving active tracks and cumulative totals', () => {
+  const counter = new VehicleCounter();
+  const roiY1 = 100;
+  const line: CountingLineConfig = { orientation: 'horizontal', position: 300 };
+
+  // Track 1 starts above (cy=270), Track 2 starts below (cy=330)
+  counter.evaluate(
+    [
+      { id: 1, x: 100, y: 150, w: 40, h: 40, life: 3, hits: 3, confirmed: true },
+      { id: 2, x: 220, y: 210, w: 40, h: 40, life: 3, hits: 3, confirmed: true },
+    ],
+    roiY1,
+    line,
+    1,
+    'DAY',
+    new Set([1, 2]),
+  );
+
+  // Frame 2: Track 1 crosses down (cy=320), Track 2 crosses up (cy=280)
+  const cross = counter.evaluate(
+    [
+      { id: 1, x: 100, y: 200, w: 40, h: 40, life: 4, hits: 4, confirmed: true },
+      { id: 2, x: 220, y: 160, w: 40, h: 40, life: 4, hits: 4, confirmed: true },
+    ],
+    roiY1,
+    line,
+    2,
+    'DAY',
+    new Set([1, 2]),
+  );
+  assert.equal(cross.vehicleCount, 2);
+  assert.equal(cross.positiveDirectionCount, 1);
+  assert.equal(cross.negativeDirectionCount, 1);
+  assert.equal(counter.getTrackedMemorySize(), 2);
+  assert.equal(counter.countedIds.size, 2);
+  assert.equal(counter.countedDirections.size, 2);
+
+  // Frame 3: Track 1 expires from tracker registry; Track 2 remains active
+  const afterPartialPrune = counter.evaluate(
+    [{ id: 2, x: 220, y: 140, w: 40, h: 40, life: 5, hits: 5, confirmed: true }],
+    roiY1,
+    line,
+    3,
+    'DAY',
+    new Set([2]),
+  );
+
+  // Track 1 removed from ALL per-track collections
+  assert.equal(counter.getTrackedMemorySize(), 1);
+  assert.equal(counter.countedIds.has(1), false);
+  assert.equal(counter.countedDirections.has(1), false);
+
+  // Active Track 2 remains intact and is not double-counted
+  assert.equal(counter.countedIds.has(2), true);
+  assert.equal(counter.countedDirections.get(2), 'up');
+  assert.equal(afterPartialPrune.boxes[0].counted, true);
+  assert.equal(afterPartialPrune.boxes[0].crossingDirection, 'up');
+  assert.equal(afterPartialPrune.newlyCounted.length, 0);
+
+  // Cumulative counts remain strictly preserved
+  assert.equal(counter.vehicleCount, 2);
+  assert.equal(counter.positiveDirectionCount, 1);
+  assert.equal(counter.negativeDirectionCount, 1);
+
+  // Frame 4: Track 2 also expires -> all per-track collections reach zero, cumulative counts preserved
+  const pruned = counter.pruneExpiredTracks(new Set());
+  assert.equal(pruned, 1);
+  assert.equal(counter.getTrackedMemorySize(), 0);
+  assert.equal(counter.countedIds.size, 0);
+  assert.equal(counter.countedDirections.size, 0);
+  assert.equal(counter.vehicleCount, 2);
+  assert.equal(counter.positiveDirectionCount, 1);
+  assert.equal(counter.negativeDirectionCount, 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -712,33 +792,69 @@ test('transitionVideoState handles load, seek CV invalidation, end-of-video, res
 // 7. Pipeline Performance Monitor
 // ---------------------------------------------------------------------------
 
-test('PipelinePerfMonitor accurately measures processing FPS, avg ms, p95 ms, and dropped frames', () => {
+test('PipelinePerfMonitor accurately measures Frame Pipeline Latency, Processing FPS, estimated drops, and optional stage averages', () => {
   const monitor = new PipelinePerfMonitor(30, 20);
 
-  // Record 20 frames at steady 33.33ms intervals with latencies 2, 2, ..., 2, 18ms
+  // Record 20 frames without stage timings -> stages must remain null (never unmeasured)
   let ts = 1000;
   for (let i = 0; i < 20; i++) {
-    const procMs = i === 19 ? 18 : 2;
-    monitor.recordFrame(procMs, ts);
+    const pipelineMs = i === 19 ? 18 : 2;
+    monitor.recordFrame(pipelineMs, ts);
     ts += 33.333;
   }
 
   const snap = monitor.getSnapshot(ts - 33.333);
   assert.ok(snap.processingFps >= 29 && snap.processingFps <= 31);
-  assert.equal(snap.avgProcessingMs, 2.8);
-  assert.equal(snap.p95ProcessingMs, 2); // 19th sorted element (index 18) is 2, 20th is 18
-  assert.equal(snap.droppedFrames, 0);
+  assert.equal(snap.avgFramePipelineMs, 2.8);
+  assert.equal(snap.p95FramePipelineMs, 2); // 19th sorted element (index 18) is 2, 20th is 18
+  assert.equal(snap.estimatedDroppedFrames, 0);
+  assert.equal(snap.stages, null);
 
-  // Simulate a 100ms frame stall (3 intervals -> 2 dropped frames)
+  // Simulate a 100ms frame stall (3 intervals -> 2 estimated dropped frames)
   monitor.recordFrame(4, ts + 66.667);
   const afterDrop = monitor.getSnapshot(ts + 66.667);
-  assert.ok(afterDrop.droppedFrames >= 2);
+  assert.ok(afterDrop.estimatedDroppedFrames >= 2);
 
   // Pause and resume 5 seconds later -> markResumed prevents false drop inflation
-  const dropsBeforePause = afterDrop.droppedFrames;
+  const dropsBeforePause = afterDrop.estimatedDroppedFrames;
   monitor.markResumed();
   monitor.recordFrame(3, ts + 5100);
-  assert.equal(monitor.getSnapshot(ts + 5100).droppedFrames, dropsBeforePause);
+  assert.equal(
+    monitor.getSnapshot(ts + 5100).estimatedDroppedFrames,
+    dropsBeforePause,
+  );
+
+  // Verify real measured stage durations are averaged accurately when supplied
+  const stagedMonitor = new PipelinePerfMonitor(30, 10);
+  const scratch = {
+    captureMs: 0,
+    detectionMs: 0,
+    trackingMs: 0,
+    analyticsMs: 0,
+    renderingMs: 0,
+  };
+  scratch.captureMs = 2.0;
+  scratch.detectionMs = 3.0;
+  scratch.trackingMs = 0.5;
+  scratch.analyticsMs = 0.5;
+  scratch.renderingMs = 4.0;
+  stagedMonitor.recordFrame(10.0, 1000, scratch);
+
+  scratch.captureMs = 4.0;
+  scratch.detectionMs = 5.0;
+  scratch.trackingMs = 1.5;
+  scratch.analyticsMs = 0.5;
+  scratch.renderingMs = 6.0;
+  stagedMonitor.recordFrame(17.0, 1033.333, scratch);
+
+  const stagedSnap = stagedMonitor.getSnapshot(1033.333);
+  assert.equal(stagedSnap.avgFramePipelineMs, 13.5);
+  assert.ok(stagedSnap.stages !== null);
+  assert.equal(stagedSnap.stages.captureMs, 3);
+  assert.equal(stagedSnap.stages.detectionMs, 4);
+  assert.equal(stagedSnap.stages.trackingMs, 1);
+  assert.equal(stagedSnap.stages.analyticsMs, 0.5);
+  assert.equal(stagedSnap.stages.renderingMs, 5);
 });
 
 // ---------------------------------------------------------------------------

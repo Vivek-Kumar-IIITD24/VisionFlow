@@ -43,7 +43,11 @@ import {
   validateVideoFile,
   type VideoInputState,
 } from './core/videoValidator';
-import { PipelinePerfMonitor, type PerfSnapshot } from './core/perfMonitor';
+import {
+  PipelinePerfMonitor,
+  type FrameStageTimings,
+  type PerfSnapshot,
+} from './core/perfMonitor';
 import { drawVisionOverlays, type OverlayOptions } from './utils/uiDraw';
 import { TopBar, type InspectorTab } from './components/TopBar';
 import { MetricsBar } from './components/MetricsBar';
@@ -56,12 +60,13 @@ const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 
 const INITIAL_PERF: PerfSnapshot = {
   processingFps: 0,
-  avgProcessingMs: 0,
-  p95ProcessingMs: 0,
-  lastProcessingMs: 0,
-  droppedFrames: 0,
+  avgFramePipelineMs: 0,
+  p95FramePipelineMs: 0,
+  lastFramePipelineMs: 0,
+  estimatedDroppedFrames: 0,
   totalProcessedFrames: 0,
   budgetMs: Number(FRAME_INTERVAL_MS.toFixed(1)),
+  stages: null,
 };
 
 export function App() {
@@ -129,6 +134,14 @@ export function App() {
   const perfMonitorRef = useRef<PipelinePerfMonitor>(
     new PipelinePerfMonitor(TARGET_FPS, 60),
   );
+  // Pre-allocated scratch object reused each frame to avoid per-frame GC allocations
+  const stageTimingsRef = useRef<FrameStageTimings>({
+    captureMs: 0,
+    detectionMs: 0,
+    trackingMs: 0,
+    analyticsMs: 0,
+    renderingMs: 0,
+  });
 
   // Mutable live pipeline state accessed inside requestAnimationFrame
   const appStateRef = useRef<AppState>(appState);
@@ -301,13 +314,16 @@ export function App() {
   }, []);
 
   /**
-   * Processes a single computer-vision frame and records real CV execution
-   * latency and throughput in PipelinePerfMonitor.
+   * Processes a single frame end-to-end and records Frame Pipeline Latency
+   * (broken down into capture, detection, tracking, analytics, and rendering)
+   * plus Processing FPS in PipelinePerfMonitor.
    */
   const processSingleFrame = useCallback(
     (advanceSource: boolean, forceSyncUi = false) => {
-      const startMs = performance.now();
+      const t0 = performance.now();
       const rgba = captureSourceFrame(advanceSource);
+      const tCaptureEnd = performance.now();
+
       if (!rgba) {
         paintDisplayCanvas();
         return;
@@ -328,6 +344,7 @@ export function App() {
         const activeSettings = settingsRef.current;
 
         // 1. Adaptive single-Gaussian background subtraction + morphology + connected components
+        const tDetStart = performance.now();
         const detOut = detectorRef.current.detect(
           rgba,
           ANALYSIS_WIDTH,
@@ -336,6 +353,7 @@ export function App() {
           PROCESS_WIDTH,
           PROCESS_HEIGHT,
         );
+        const tDetEnd = performance.now();
 
         lastMaskRef.current = {
           mask: detOut.roiMask,
@@ -348,8 +366,9 @@ export function App() {
           detOut.detections,
           activeSettings.maxTrackDistance,
         );
+        const tTrackEnd = performance.now();
 
-        // 3. Genuine directional line-crossing evaluation (horizontal or vertical)
+        // 3. Analytics: directional line-crossing evaluation + Road Occupancy (%) & Motion Index
         const roiY1 = Math.round(PROCESS_HEIGHT * activeSettings.roiStart);
         const lineConfig: CountingLineConfig = {
           orientation: activeSettings.lineOrientation,
@@ -375,7 +394,6 @@ export function App() {
           lineFlashRef.current -= 1;
         }
 
-        // 4. Separate Road Occupancy (%) and gradient Motion Index inside ROI
         const metrics = motionRef.current.update(
           detOut.roiGray,
           detOut.roiWidth,
@@ -385,11 +403,24 @@ export function App() {
         );
         lastOccupancyRef.current = metrics.avgRoadOccupancyPct;
         lastMotionIndexRef.current = metrics.avgMotionIndex;
+        const tAnalyticsEnd = performance.now();
 
+        // 4. Canvas overlay rendering
         paintDisplayCanvas();
+        const tRenderEnd = performance.now();
 
-        const endMs = performance.now();
-        perfMonitorRef.current.recordFrame(endMs - startMs, endMs);
+        const stages = stageTimingsRef.current;
+        stages.captureMs = tCaptureEnd - t0;
+        stages.detectionMs = tDetEnd - tDetStart;
+        stages.trackingMs = tTrackEnd - tDetEnd;
+        stages.analyticsMs = tAnalyticsEnd - tTrackEnd;
+        stages.renderingMs = tRenderEnd - tAnalyticsEnd;
+
+        perfMonitorRef.current.recordFrame(
+          tRenderEnd - t0,
+          tRenderEnd,
+          stages,
+        );
 
         // Sync React telemetry (immediately on count change or every 3 frames)
         if (
@@ -406,7 +437,7 @@ export function App() {
           setMotionHistory(metrics.motionHistory);
           setActiveTracks(evalResult.boxes.length);
           setFrameIndex(frameCountRef.current);
-          setPerfSnapshot(perfMonitorRef.current.getSnapshot(endMs));
+          setPerfSnapshot(perfMonitorRef.current.getSnapshot(tRenderEnd));
           if (evalResult.newlyCounted.length > 0) {
             setEvents((prev) =>
               [...evalResult.newlyCounted, ...prev].slice(0, 120),

@@ -135,14 +135,31 @@ export class VehicleCounter {
   }
 
   /**
-   * Removes centroid/side memory for tracks that have been deleted from the
-   * tracker registry so internal state stays bounded over long video streams.
+   * Removes expired track IDs from all per-track collections (trackMemory,
+   * countedIds, and countedDirections) so memory stays bounded over long video
+   * streams while strictly preserving cumulative totals (vehicleCount,
+   * positiveDirectionCount, negativeDirectionCount) and active tracks.
    */
   public pruneExpiredTracks(activeTrackIds: ReadonlySet<number>): number {
     let removed = 0;
     for (const id of this.trackMemory.keys()) {
       if (!activeTrackIds.has(id)) {
         this.trackMemory.delete(id);
+        this.countedIds.delete(id);
+        this.countedDirections.delete(id);
+        removed += 1;
+      }
+    }
+    for (const id of this.countedIds) {
+      if (!activeTrackIds.has(id)) {
+        this.countedIds.delete(id);
+        this.countedDirections.delete(id);
+        removed += 1;
+      }
+    }
+    for (const id of this.countedDirections.keys()) {
+      if (!activeTrackIds.has(id)) {
+        this.countedDirections.delete(id);
         removed += 1;
       }
     }

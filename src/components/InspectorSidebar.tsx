@@ -344,11 +344,11 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
             </button>
           </div>
 
-          {/* Measured Pipeline Performance Readout */}
+          {/* Measured Frame Pipeline Latency & Stage Readout */}
           <div className="p-3.5">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
-                Measured Throughput
+                Frame Pipeline Latency
               </h2>
               <span className="font-mono text-[11px] text-slate-500">
                 Budget {perf.budgetMs} ms
@@ -370,7 +370,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                   data-testid="perf-avg-ms"
                   className="mt-0.5 text-xs font-semibold text-slate-200"
                 >
-                  {perf.avgProcessingMs.toFixed(1)}
+                  {perf.avgFramePipelineMs.toFixed(1)}
                 </p>
               </div>
               <div>
@@ -379,21 +379,33 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                   data-testid="perf-p95-ms"
                   className="mt-0.5 text-xs font-semibold text-sky-300"
                 >
-                  {perf.p95ProcessingMs.toFixed(1)}
+                  {perf.p95FramePipelineMs.toFixed(1)}
                 </p>
               </div>
               <div>
-                <p className="text-[10px] text-slate-500">Drops</p>
+                <p className="text-[10px] text-slate-500">Est. Drops</p>
                 <p
                   data-testid="perf-drops"
                   className={`mt-0.5 text-xs font-semibold ${
-                    perf.droppedFrames > 0 ? 'text-amber-300' : 'text-slate-300'
+                    perf.estimatedDroppedFrames > 0 ? 'text-amber-300' : 'text-slate-300'
                   }`}
                 >
-                  {perf.droppedFrames}
+                  {perf.estimatedDroppedFrames}
                 </p>
               </div>
             </div>
+            {perf.stages && (
+              <div
+                data-testid="perf-stages"
+                className="mt-1.5 flex items-center justify-between px-1 font-mono text-[10px] text-slate-400 tabular-nums"
+              >
+                <span>Cap {perf.stages.captureMs.toFixed(1)}</span>
+                <span>Det {perf.stages.detectionMs.toFixed(1)}</span>
+                <span>Trk {perf.stages.trackingMs.toFixed(1)}</span>
+                <span>Ana {perf.stages.analyticsMs.toFixed(1)}</span>
+                <span>Rnd {perf.stages.renderingMs.toFixed(1)}ms</span>
+              </div>
+            )}
           </div>
         </div>
       ) : (
