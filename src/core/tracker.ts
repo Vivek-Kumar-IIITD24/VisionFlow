@@ -2,6 +2,12 @@ import {
   FORBIDDEN_ASSIGNMENT_COST,
   solveHungarianAssignment,
 } from './hungarian';
+import {
+  UNKNOWN_VEHICLE_CLASS,
+  type VehicleClassName,
+} from './detection/cocoClasses';
+import type { DetectionMethod } from './detection/VehicleDetector';
+
 export {
   VehicleCounter,
   signedDistanceFromLine,
@@ -21,6 +27,10 @@ export interface DetectionRect {
   w: number;
   h: number;
   area?: number;
+  classId?: number;
+  className?: VehicleClassName;
+  confidence?: number;
+  source?: DetectionMethod;
 }
 
 export type TrackLifecycleState = 'tentative' | 'confirmed';
@@ -119,6 +129,15 @@ export interface TrackRecord {
   hits: number;
   missedFrames: number;
   trail: Array<[number, number]>;
+  /** Stable track-level class derived from confidence-weighted voting history. */
+  className: VehicleClassName;
+  classId?: number;
+  /** Latest real model confidence score (undefined for Classical CV). */
+  confidence?: number;
+  source: DetectionMethod;
+  /** Confidence-weighted exponentially decayed class score accumulator. */
+  classScoreTotals: Map<VehicleClassName, number>;
+  classIdByName: Map<VehicleClassName, number>;
 }
 
 export interface TrackerOutputTrack {
@@ -135,6 +154,10 @@ export interface TrackerOutputTrack {
   state: TrackLifecycleState;
   vx: number;
   vy: number;
+  classId?: number;
+  className: VehicleClassName;
+  confidence?: number;
+  source: DetectionMethod;
 }
 
 export interface MultiObjectTrackerOptions {
@@ -152,6 +175,8 @@ export interface MultiObjectTrackerOptions {
   iouWeight?: number;
   /** Maximum trajectory points kept per track. */
   maxTrailLength?: number;
+  /** Decay factor applied to accumulated class votes each matched frame (0..1). */
+  classVoteDecay?: number;
   /** Optional custom motion predictor (e.g. future Kalman filter). */
   predictor?: TrackMotionPredictor;
 }
@@ -187,8 +212,10 @@ function stateToBbox(s: MotionState): DetectionRect {
 
 /**
  * Multi-object tracker using constant-velocity prediction, combined IoU and
- * Euclidean distance cost gating, global 1-to-1 Hungarian assignment, and a
- * full tentative -> confirmed -> deleted track lifecycle registry.
+ * Euclidean distance cost gating, global 1-to-1 Hungarian assignment, track
+ * lifecycle management, and confidence-weighted track-level class stability.
+ *
+ * Shared by both Classical CV and YOLOX detection pipelines.
  */
 export class MultiObjectTracker {
   public readonly registry: Map<number, TrackRecord> = new Map();
@@ -198,11 +225,12 @@ export class MultiObjectTracker {
   private readonly predictor: TrackMotionPredictor;
   private maxDistance: number;
   private readonly minIoU: number;
-  private readonly minHitsToConfirm: number;
+  private minHitsToConfirm: number;
   private readonly maxMissedFrames: number;
   private readonly maxTentativeMissedFrames: number;
   private readonly iouWeight: number;
   private readonly maxTrailLength: number;
+  private readonly classVoteDecay: number;
 
   constructor(options: MultiObjectTrackerOptions = {}) {
     this.maxDistance = options.maxDistance ?? 60;
@@ -212,7 +240,12 @@ export class MultiObjectTracker {
     this.maxTentativeMissedFrames = options.maxTentativeMissedFrames ?? 2;
     this.iouWeight = options.iouWeight ?? 0.45;
     this.maxTrailLength = options.maxTrailLength ?? 24;
+    this.classVoteDecay = options.classVoteDecay ?? 0.9;
     this.predictor = options.predictor ?? new ConstantVelocityPredictor();
+  }
+
+  public setMinHitsToConfirm(minHits: number): void {
+    this.minHitsToConfirm = Math.max(1, Math.min(10, Math.round(minHits)));
   }
 
   public reset(): void {
@@ -227,6 +260,54 @@ export class MultiObjectTracker {
    */
   public getActiveTrackIds(): Set<number> {
     return new Set(this.registry.keys());
+  }
+
+  private applyClassObservation(track: TrackRecord, det: DetectionRect): void {
+    const obsSource: DetectionMethod = det.source ?? track.source ?? 'classical';
+    const obsClass: VehicleClassName = det.className ?? UNKNOWN_VEHICLE_CLASS;
+    track.source = obsSource;
+
+    if (obsSource === 'classical' || obsClass === UNKNOWN_VEHICLE_CLASS) {
+      if (track.classScoreTotals.size === 0) {
+        track.className = UNKNOWN_VEHICLE_CLASS;
+        track.classId = undefined;
+        track.confidence = undefined;
+      }
+      return;
+    }
+
+    // Decay prior accumulated class weights slightly so tracks stay stable yet adaptable
+    for (const [cls, score] of track.classScoreTotals.entries()) {
+      track.classScoreTotals.set(cls, score * this.classVoteDecay);
+    }
+
+    const weight =
+      typeof det.confidence === 'number' && Number.isFinite(det.confidence)
+        ? Math.max(0.05, Math.min(1, det.confidence))
+        : 0.5;
+
+    const prevWeight = track.classScoreTotals.get(obsClass) ?? 0;
+    track.classScoreTotals.set(obsClass, prevWeight + weight);
+    if (det.classId !== undefined) {
+      track.classIdByName.set(obsClass, det.classId);
+    }
+
+    // Derive stable track-level class from highest accumulated confidence weight
+    let winningClass: VehicleClassName = obsClass;
+    let winningScore = -1;
+    for (const [cls, score] of track.classScoreTotals.entries()) {
+      if (score > winningScore) {
+        winningScore = score;
+        winningClass = cls;
+      }
+    }
+
+    track.className = winningClass;
+    track.classId = track.classIdByName.get(winningClass);
+    track.confidence =
+      typeof det.confidence === 'number' && Number.isFinite(det.confidence)
+        ? det.confidence
+        : track.confidence;
   }
 
   public update(
@@ -250,7 +331,6 @@ export class MultiObjectTracker {
     const costMatrix: number[][] = existingTracks.map((track, rIdx) => {
       const pred = predictedStates[rIdx];
       const predBox = track.predictedBbox;
-      // Allow slightly larger search radius when a track is coasting through brief occlusion
       const coastBoost = 1 + Math.min(track.missedFrames, 3) * 0.25;
       const effectiveMaxDist = maxDist * coastBoost;
 
@@ -287,6 +367,8 @@ export class MultiObjectTracker {
       track.age += 1;
       track.hits += 1;
       track.missedFrames = 0;
+
+      this.applyClassObservation(track, det);
 
       if (track.hits >= this.minHitsToConfirm) {
         track.state = 'confirmed';
@@ -332,6 +414,9 @@ export class MultiObjectTracker {
       const initialState: TrackLifecycleState =
         this.minHitsToConfirm <= 1 ? 'confirmed' : 'tentative';
 
+      const source: DetectionMethod = det.source ?? 'classical';
+      const className: VehicleClassName = det.className ?? UNKNOWN_VEHICLE_CLASS;
+
       const record: TrackRecord = {
         id,
         bbox: { x: det.x, y: det.y, w: det.w, h: det.h, area: det.area },
@@ -342,15 +427,20 @@ export class MultiObjectTracker {
         hits: 1,
         missedFrames: 0,
         trail: initialTrail,
+        className,
+        classId: det.classId,
+        confidence: det.confidence,
+        source,
+        classScoreTotals: new Map(),
+        classIdByName: new Map(),
       };
+      this.applyClassObservation(record, det);
 
       this.registry.set(id, record);
       this.trails.set(id, initialTrail);
     }
 
-    // 7. Emit tracks currently observed this frame (plus confirmed tracks coasting <= 1 frame?
-    // Emit observed tracks so bounding boxes stay tight on actual vehicles, while registry keeps
-    // coasting tracks alive for re-association upon reappearance!)
+    // 7. Emit tracks observed on this frame
     const output: TrackerOutputTrack[] = [];
     for (const track of this.registry.values()) {
       if (track.missedFrames === 0) {
@@ -368,6 +458,10 @@ export class MultiObjectTracker {
           state: track.state,
           vx: track.motion.vx,
           vy: track.motion.vy,
+          classId: track.classId,
+          className: track.className,
+          confidence: track.confidence,
+          source: track.source,
         });
       }
     }

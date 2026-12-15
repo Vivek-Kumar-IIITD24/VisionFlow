@@ -5,10 +5,15 @@ import {
   type SceneMode,
   type SceneSettings,
 } from '../core/config';
+import { getVehicleClassColor } from '../core/detection/cocoClasses';
+import type { DetectionMethod } from '../core/detection/VehicleDetector';
 import type { CrossingDirectionLabel, TrackedBox } from '../core/tracker';
 
 export interface OverlayOptions {
   showBoxes: boolean;
+  showClassLabels: boolean;
+  showConfidence: boolean;
+  showTrackIds: boolean;
   showRoiAndLine: boolean;
   showFgMask: boolean;
   showTrails: boolean;
@@ -18,10 +23,11 @@ export interface OverlayOptions {
 export interface RenderOverlayParams {
   ctx: CanvasRenderingContext2D;
   settings: SceneSettings;
+  detectionMethod: DetectionMethod;
   mode: SceneMode;
   vehicleCount: number;
-  avgRoadOccupancyPct: number;
-  avgMotionIndex: number;
+  avgRoadOccupancyPct: number | null;
+  avgMotionIndex: number | null;
   appState: AppState;
   boxes: TrackedBox[];
   trails: Map<number, Array<[number, number]>>;
@@ -44,7 +50,12 @@ function ensureMaskCanvas(
   if (!maskOffscreen) {
     maskOffscreen = document.createElement('canvas');
   }
-  if (maskOffscreen.width !== w || maskOffscreen.height !== h || !maskCtx || !maskImageData) {
+  if (
+    maskOffscreen.width !== w ||
+    maskOffscreen.height !== h ||
+    !maskCtx ||
+    !maskImageData
+  ) {
     maskOffscreen.width = w;
     maskOffscreen.height = h;
     maskCtx = maskOffscreen.getContext('2d');
@@ -69,12 +80,22 @@ function directionArrow(dir?: CrossingDirectionLabel): string {
   }
 }
 
+function getBoxStrokeColor(box: TrackedBox): string {
+  if (box.source === 'yolox') {
+    return getVehicleClassColor(box.className);
+  }
+  if (box.counted) return '#10B981';
+  return box.confirmed ? '#EF4444' : '#F59E0B';
+}
+
 /**
  * Renders VisionFlow computer vision overlays onto the 1280x720 display canvas.
+ * Boxes and trails are expected in full-frame display coordinates (0..1280, 0..720).
  */
 export function drawVisionOverlays({
   ctx,
   settings,
+  detectionMethod,
   mode,
   vehicleCount,
   avgRoadOccupancyPct,
@@ -97,8 +118,14 @@ export function drawVisionOverlays({
     ? Math.round(h * settings.lineRatio)
     : Math.round(w * settings.lineRatio);
 
-  // 1. Optional live adaptive single-Gaussian foreground mask visualization inside ROI
-  if (options.showFgMask && roiMask && maskWidth > 0 && maskHeight > 0) {
+  // 1. Optional adaptive single-Gaussian foreground mask (Classical CV only)
+  if (
+    detectionMethod === 'classical' &&
+    options.showFgMask &&
+    roiMask &&
+    maskWidth > 0 &&
+    maskHeight > 0
+  ) {
     const maskSurface = ensureMaskCanvas(maskWidth, maskHeight);
     if (maskSurface && maskOffscreen) {
       const { ctx: mCtx, imgData } = maskSurface;
@@ -129,7 +156,7 @@ export function drawVisionOverlays({
   // 2. ROI Zone & Horizontal/Vertical Counting Line
   if (options.showRoiAndLine) {
     ctx.save();
-    ctx.fillStyle = 'rgba(11, 15, 23, 0.28)';
+    ctx.fillStyle = 'rgba(11, 15, 23, 0.25)';
     ctx.fillRect(0, 0, w, roiY1);
     ctx.fillRect(0, roiY2, w, h - roiY2);
 
@@ -171,7 +198,9 @@ export function drawVisionOverlays({
       ? `COUNT LINE Y ${Math.round(settings.lineRatio * 100)}%`
       : `COUNT LINE X ${Math.round(settings.lineRatio * 100)}%`;
     const labelW = ctx.measureText(lineLabel).width + 18;
-    ctx.fillStyle = isFlashing ? 'rgba(16, 185, 129, 0.92)' : 'rgba(239, 68, 68, 0.88)';
+    ctx.fillStyle = isFlashing
+      ? 'rgba(16, 185, 129, 0.92)'
+      : 'rgba(239, 68, 68, 0.88)';
     if (isHorizontal) {
       ctx.fillRect(w - labelW - 14, linePos - 26, labelW, 22);
       ctx.fillStyle = '#FFFFFF';
@@ -186,51 +215,60 @@ export function drawVisionOverlays({
     ctx.restore();
   }
 
-  // 3. Trajectory trails
+  // 3. Trajectory trails (full-frame coordinates)
   if (options.showTrails && options.showBoxes) {
     ctx.save();
     for (const box of boxes) {
       const trail = trails.get(box.id);
       if (!trail || trail.length < 2) continue;
-      ctx.strokeStyle = box.counted
-        ? 'rgba(16, 185, 129, 0.65)'
-        : box.confirmed
-          ? 'rgba(239, 68, 68, 0.65)'
-          : 'rgba(245, 158, 11, 0.55)';
+      ctx.strokeStyle = getBoxStrokeColor(box);
+      ctx.globalAlpha = 0.68;
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let i = 0; i < trail.length; i++) {
         const [tx, ty] = trail[i];
-        const drawY = ty + roiY1;
-        if (i === 0) ctx.moveTo(tx, drawY);
-        else ctx.lineTo(tx, drawY);
+        if (i === 0) ctx.moveTo(tx, ty);
+        else ctx.lineTo(tx, ty);
       }
       ctx.stroke();
     }
     ctx.restore();
   }
 
-  // 4. Tracked Bounding Boxes + Persistent IDs & Crossing Direction
+  // 4. Tracked Bounding Boxes (distinct YOLOX corner-accented class boxes vs Classical boxes)
   if (options.showBoxes) {
     ctx.save();
-    ctx.font = '600 14px "IBM Plex Mono", monospace';
+    ctx.font = '600 13px "IBM Plex Mono", monospace';
     for (const box of boxes) {
-      const drawY = box.y + roiY1;
-      const color = box.counted
-        ? '#10B981'
-        : box.confirmed
-          ? '#EF4444'
-          : '#F59E0B';
+      const color = getBoxStrokeColor(box);
+      const isYolox = box.source === 'yolox';
 
       ctx.strokeStyle = color;
-      ctx.lineWidth = box.confirmed ? 2.5 : 1.75;
+      ctx.lineWidth = box.confirmed ? (isYolox ? 2.5 : 2.25) : 1.75;
       if (!box.confirmed) {
         ctx.setLineDash([5, 4]);
       } else {
         ctx.setLineDash([]);
       }
-      ctx.strokeRect(box.x, drawY, box.w, box.h);
+      ctx.strokeRect(box.x, box.y, box.w, box.h);
       ctx.setLineDash([]);
+
+      // Subtle translucent class tint + corner ticks for YOLOX boxes so they look visually distinct
+      if (isYolox && box.confirmed) {
+        ctx.fillStyle = `${color}18`;
+        ctx.fillRect(box.x, box.y, box.w, box.h);
+        const corner = Math.min(12, Math.floor(Math.min(box.w, box.h) * 0.25));
+        ctx.strokeStyle = '#F8FAFC';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(box.x, box.y + corner);
+        ctx.lineTo(box.x, box.y);
+        ctx.lineTo(box.x + corner, box.y);
+        ctx.moveTo(box.x + box.w - corner, box.y);
+        ctx.lineTo(box.x + box.w, box.y);
+        ctx.lineTo(box.x + box.w, box.y + corner);
+        ctx.stroke();
+      }
 
       // Centroid marker
       ctx.fillStyle = color;
@@ -238,14 +276,34 @@ export function drawVisionOverlays({
       ctx.arc(box.cx, box.cy, 3.5, 0, Math.PI * 2);
       ctx.fill();
 
-      // ID + optional crossing direction arrow
-      const label = `#${box.id}${directionArrow(box.crossingDirection)}`;
-      const textWidth = ctx.measureText(label).width;
-      const tagY = Math.max(4, drawY - 22);
-      ctx.fillStyle = color;
-      ctx.fillRect(box.x, tagY, textWidth + 12, 20);
-      ctx.fillStyle = '#0B0F17';
-      ctx.fillText(label, box.x + 6, tagY + 14);
+      // Build configurable label parts
+      const parts: string[] = [];
+      if (options.showTrackIds) {
+        parts.push(`#${box.id}`);
+      }
+      if (options.showClassLabels && (isYolox || box.className !== 'Moving Object')) {
+        parts.push(box.className);
+      }
+      if (
+        options.showConfidence &&
+        isYolox &&
+        typeof box.confidence === 'number'
+      ) {
+        parts.push(`${Math.round(box.confidence * 100)}%`);
+      }
+
+      const dirSuffix = directionArrow(box.crossingDirection);
+      const label = `${parts.join(' ')}${dirSuffix}`.trim();
+
+      if (label.length > 0) {
+        const textWidth = ctx.measureText(label).width;
+        const tagY = Math.max(4, box.y - 22);
+        const tagX = Math.max(2, Math.min(w - textWidth - 14, box.x));
+        ctx.fillStyle = color;
+        ctx.fillRect(tagX, tagY, textWidth + 12, 20);
+        ctx.fillStyle = '#0B0F17';
+        ctx.fillText(label, tagX + 6, tagY + 14);
+      }
     }
     ctx.restore();
   }
@@ -254,10 +312,10 @@ export function drawVisionOverlays({
   if (options.showCanvasHud) {
     ctx.save();
     ctx.fillStyle = 'rgba(11, 15, 23, 0.86)';
-    ctx.fillRect(16, 16, 268, 126);
+    ctx.fillRect(16, 16, 286, 126);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(16, 16, 268, 126);
+    ctx.strokeRect(16, 16, 286, 126);
 
     const stateLabel =
       appState === AppState.Running
@@ -265,10 +323,11 @@ export function drawVisionOverlays({
         : appState === AppState.Paused
           ? 'PAUSED'
           : 'READY';
+    const engineLabel = detectionMethod === 'yolox' ? 'YOLOX AI' : 'CLASSICAL CV';
 
-    ctx.font = '500 13px "IBM Plex Mono", monospace';
+    ctx.font = '500 12px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#94A3B8';
-    ctx.fillText(`MODE: ${mode}  ·  ${stateLabel}`, 28, 39);
+    ctx.fillText(`${engineLabel} · ${mode} · ${stateLabel}`, 28, 39);
 
     ctx.font = '600 25px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#10B981';
@@ -276,10 +335,18 @@ export function drawVisionOverlays({
 
     ctx.font = '500 13px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#38BDF8';
-    ctx.fillText(`Occupancy: ${avgRoadOccupancyPct.toFixed(1)}% ROI`, 28, 99);
+    ctx.fillText(
+      `Occupancy: ${avgRoadOccupancyPct !== null ? `${avgRoadOccupancyPct.toFixed(1)}% ROI` : 'N/A (YOLOX)'}`,
+      28,
+      99,
+    );
 
     ctx.fillStyle = '#CBD5E1';
-    ctx.fillText(`Motion Idx: ${avgMotionIndex.toFixed(3)}`, 28, 123);
+    ctx.fillText(
+      `Motion Idx: ${avgMotionIndex !== null ? avgMotionIndex.toFixed(3) : 'N/A'}`,
+      28,
+      123,
+    );
     ctx.restore();
   }
 }

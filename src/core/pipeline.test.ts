@@ -31,6 +31,34 @@ import {
 } from './videoValidator';
 import { PipelinePerfMonitor } from './perfMonitor';
 import { classifyCameraError, stopMediaStream } from './webcamState';
+import {
+  YOLOX_TINY_MANIFEST,
+  expectedYoloxAnchorCount,
+  validateModelManifest,
+  validateYoloxTensorShapes,
+  verifyModelChecksum,
+} from './detection/modelManifest';
+import {
+  DEFAULT_YOLOX_CONFIG,
+  validateYoloxConfig,
+} from './detection/VehicleDetector';
+import {
+  DEFAULT_ALLOWED_VEHICLE_CLASS_IDS,
+  VEHICLE_COCO_ID_MAP,
+  isAllowedVehicleClass,
+} from './detection/cocoClasses';
+import { preprocessRgbaBuffer } from './detection/preprocessing';
+import { applyClassAwareNms, computeBoxIoUXyxy } from './detection/nms';
+import { decodeYoloxOutput, getYoloxGridTable } from './detection/postprocessing';
+import { YOLOXVehicleDetector } from './detection/YOLOXVehicleDetector';
+import type { YoloxSessionAdapter } from './detection/modelManager';
+import { ClassicalVehicleDetector } from './detection/ClassicalVehicleDetector';
+import {
+  COMPARISON_DISCLAIMER,
+  buildComparisonCsv,
+  generateOperationalFindings,
+  type ComparisonRunRecord,
+} from './comparisonLab';
 
 function makeSolidRgba(
   width: number,
@@ -901,3 +929,459 @@ test('stopMediaStream stops every track and clears onended handlers safely', () 
   assert.equal(trackB.onended, null);
   assert.equal(stopMediaStream(null), 0);
 });
+
+// ---------------------------------------------------------------------------
+// 9. Phase 2 — YOLOX Manifest, Checksum, Tensor Shapes & Config Validation
+// ---------------------------------------------------------------------------
+
+test('YOLOX model manifest, tensor shape validation, SHA-256 verification, and config validation', async () => {
+  const validManifest = validateModelManifest(YOLOX_TINY_MANIFEST);
+  assert.equal(validManifest.valid, true);
+  assert.equal(expectedYoloxAnchorCount(416, 416, [8, 16, 32]), 3549);
+  assert.equal(expectedYoloxAnchorCount(640, 640, [8, 16, 32]), 8400);
+
+  // Invalid manifest (bad SHA-256 & mismatched anchor count) is rejected
+  const badManifest = validateModelManifest({
+    ...YOLOX_TINY_MANIFEST,
+    sha256: 'not-a-sha',
+    outputShape: [1, 100, 85],
+  });
+  assert.equal(badManifest.valid, false);
+  assert.ok(badManifest.errors.length >= 2);
+
+  // Tensor shape validation accepts real 416x416 / 3549 and 640x640 / 8400 shapes
+  const ok416 = validateYoloxTensorShapes([1, 3, 416, 416], [1, 3549, 85]);
+  assert.equal(ok416.valid, true);
+  assert.equal(ok416.inputWidth, 416);
+
+  const ok640 = validateYoloxTensorShapes([1, 3, 640, 640], [1, 8400, 85]);
+  assert.equal(ok640.valid, true);
+  assert.equal(ok640.inputWidth, 640);
+
+  // Reject wrong channel count or mismatched anchor count
+  assert.equal(
+    validateYoloxTensorShapes([1, 1, 416, 416], [1, 3549, 85]).valid,
+    false,
+  );
+  assert.equal(
+    validateYoloxTensorShapes([1, 3, 416, 416], [1, 8400, 85]).valid,
+    false,
+  );
+
+  // SHA-256 verification matches deterministic bytes and rejects tampered bytes
+  const sampleBytes = new TextEncoder().encode('visionflow-yolox-checksum-test');
+  const expectedSha =
+    (await verifyModelChecksum(sampleBytes, '0'.repeat(64))).actualSha256;
+  const passCheck = await verifyModelChecksum(sampleBytes, expectedSha);
+  assert.equal(passCheck.valid, true);
+
+  const tampered = new Uint8Array(sampleBytes);
+  tampered[0] ^= 0xff;
+  const failCheck = await verifyModelChecksum(tampered, expectedSha);
+  assert.equal(failCheck.valid, false);
+
+  // Runtime config validation clamps out-of-range values & strips non-vehicle COCO IDs
+  const validated = validateYoloxConfig({
+    confidenceThreshold: 1.5,
+    nmsIouThreshold: 0.01,
+    maxDetections: 999,
+    allowedClassIds: [0, 2, 7, 99, 2],
+    frameInterval: 0,
+    providerPreference: 'wasm',
+  });
+  assert.equal(validated.confidenceThreshold, 0.95);
+  assert.equal(validated.nmsIouThreshold, 0.1);
+  assert.equal(validated.maxDetections, 300);
+  assert.deepEqual(validated.allowedClassIds, [2, 7]);
+  assert.equal(validated.frameInterval, 1);
+  assert.equal(validated.providerPreference, 'wasm');
+
+  // Verify COCO vehicle class map integrity
+  assert.equal(VEHICLE_COCO_ID_MAP[2], 'Car');
+  assert.equal(VEHICLE_COCO_ID_MAP[5], 'Bus');
+  assert.equal(VEHICLE_COCO_ID_MAP[7], 'Truck');
+  assert.equal(isAllowedVehicleClass(2, DEFAULT_ALLOWED_VEHICLE_CLASS_IDS), true);
+  assert.equal(isAllowedVehicleClass(0, DEFAULT_ALLOWED_VEHICLE_CLASS_IDS), false); // Person excluded
+});
+
+// ---------------------------------------------------------------------------
+// 10. Phase 2 — YOLOX Preprocessing (Letterbox, BGR [0,255], NCHW)
+// ---------------------------------------------------------------------------
+
+test('preprocessRgbaBuffer preserves aspect ratio with top-left 114 padding, BGR order, and [0,255] NCHW layout', () => {
+  const srcW = 1280;
+  const srcH = 720;
+  // Solid pixel (R=200, G=100, B=50)
+  const rgba = makeSolidRgba(srcW, srcH, 200, 100, 50);
+
+  const out = preprocessRgbaBuffer(rgba, srcW, srcH, YOLOX_TINY_MANIFEST.preprocessing);
+  assert.deepEqual(out.dims, [1, 3, 416, 416]);
+  assert.equal(out.resizedWidth, 416);
+  assert.equal(out.resizedHeight, 234); // Math.floor(720 * 416 / 1280) = 234
+  assert.ok(Math.abs(out.ratio - 416 / 1280) < 1e-6);
+
+  const plane = 416 * 416;
+  // Top-left active pixel (0, 0): BGR order -> C0=B(50), C1=G(100), C2=R(200)
+  assert.equal(out.tensorData[0], 50);
+  assert.equal(out.tensorData[plane], 100);
+  assert.equal(out.tensorData[2 * plane], 200);
+
+  // Bottom letterbox padding row (y = 300 > 234): all 3 channels padded with 114
+  const padIdx = 300 * 416 + 10;
+  assert.equal(out.tensorData[padIdx], 114);
+  assert.equal(out.tensorData[plane + padIdx], 114);
+  assert.equal(out.tensorData[2 * plane + padIdx], 114);
+});
+
+// ---------------------------------------------------------------------------
+// 11. Phase 2 — YOLOX Raw Grid/Stride Decoding & Class-Aware NMS
+// ---------------------------------------------------------------------------
+
+test('decodeYoloxOutput decodes raw grid/stride offsets, filters COCO vehicles, runs class-aware NMS, and rejects invalid shapes', () => {
+  const postSpec = YOLOX_TINY_MANIFEST.postprocessing;
+  const grid = getYoloxGridTable(416, 416, postSpec.strides);
+  assert.equal(grid.totalAnchors, 3549);
+
+  // Helper to encode a target box in 416x416 letterboxed space at anchor index `idx`
+  const raw = new Float32Array(3549 * 85);
+  const encodeBox = (
+    anchorIdx: number,
+    cxInput: number,
+    cyInput: number,
+    wInput: number,
+    hInput: number,
+    objConf: number,
+    classId: number,
+    classProb: number,
+  ) => {
+    const base = anchorIdx * 85;
+    const stride = grid.strides[anchorIdx];
+    raw[base + 0] = cxInput / stride - grid.gridX[anchorIdx];
+    raw[base + 1] = cyInput / stride - grid.gridY[anchorIdx];
+    raw[base + 2] = Math.log(wInput / stride);
+    raw[base + 3] = Math.log(hInput / stride);
+    raw[base + 4] = objConf;
+    raw[base + 5 + classId] = classProb;
+  };
+
+  // Scale for 1280x720 -> 416x416 is 0.325
+  const ratio = 416 / 1280;
+  const prepMeta = {
+    tensorData: new Float32Array(0),
+    dims: [1, 3, 416, 416] as [1, 3, number, number],
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    inputWidth: 416,
+    inputHeight: 416,
+    resizedWidth: 416,
+    resizedHeight: 234,
+    ratio,
+    padX: 0,
+    padY: 0,
+  };
+
+  // 1) Car at source (x=200, y=200, w=120, h=80) -> cx=260, cy=240
+  encodeBox(100, 260 * ratio, 240 * ratio, 120 * ratio, 80 * ratio, 0.9, 2, 0.92);
+  // 2) Duplicate overlapping Car with lower score -> MUST be suppressed by class-aware NMS
+  encodeBox(101, 264 * ratio, 242 * ratio, 120 * ratio, 80 * ratio, 0.7, 2, 0.8);
+  // 3) Overlapping Truck at same spot -> MUST survive because NMS is class-aware
+  encodeBox(102, 262 * ratio, 241 * ratio, 130 * ratio, 90 * ratio, 0.85, 7, 0.85);
+  // 4) Person (COCO ID 0) with high confidence -> MUST be filtered out
+  encodeBox(200, 600 * ratio, 300 * ratio, 60 * ratio, 140 * ratio, 0.95, 0, 0.95);
+  // 5) Low-confidence Bus (0.4 * 0.5 = 0.20 < 0.35) -> MUST be filtered out
+  encodeBox(300, 800 * ratio, 350 * ratio, 160 * ratio, 100 * ratio, 0.4, 5, 0.5);
+
+  const dets = decodeYoloxOutput(raw, [1, 3549, 85], prepMeta, postSpec, {
+    confidenceThreshold: 0.35,
+    nmsIouThreshold: 0.45,
+    maxDetections: 100,
+    allowedClassIds: [1, 2, 3, 5, 7],
+  });
+
+  assert.equal(dets.length, 2);
+  const car = dets.find((d) => d.className === 'Car');
+  const truck = dets.find((d) => d.className === 'Truck');
+  assert.ok(car);
+  assert.ok(truck);
+  assert.equal(car.source, 'yolox');
+  assert.ok(Math.abs(car.x - 200) <= 2);
+  assert.ok(Math.abs(car.y - 200) <= 2);
+  assert.ok(Math.abs(car.width - 120) <= 2);
+  assert.ok(Math.abs(car.height - 80) <= 2);
+  assert.ok(Math.abs((car.confidence ?? 0) - 0.828) < 0.01);
+
+  // Empty tensor produces zero detections cleanly
+  const empty = decodeYoloxOutput(
+    new Float32Array(3549 * 85),
+    [1, 3549, 85],
+    prepMeta,
+    postSpec,
+    {
+      confidenceThreshold: 0.35,
+      nmsIouThreshold: 0.45,
+      maxDetections: 100,
+      allowedClassIds: [1, 2, 3, 5, 7],
+    },
+  );
+  assert.equal(empty.length, 0);
+
+  // Direct NMS unit checks
+  assert.equal(
+    computeBoxIoUXyxy(
+      { x1: 0, y1: 0, x2: 10, y2: 10, classId: 2, confidence: 0.9 },
+      { x1: 0, y1: 0, x2: 10, y2: 10, classId: 2, confidence: 0.8 },
+    ),
+    1,
+  );
+  const nmsKept = applyClassAwareNms(
+    [
+      { x1: 10, y1: 10, x2: 60, y2: 60, confidence: 0.9, classId: 2 },
+      { x1: 12, y1: 12, x2: 62, y2: 62, confidence: 0.7, classId: 2 },
+      { x1: 12, y1: 12, x2: 62, y2: 62, confidence: 0.65, classId: 7 },
+    ],
+    0.45,
+    10,
+  );
+  assert.equal(nmsKept.length, 2);
+
+  // Invalid tensor shape throws explicitly
+  assert.throws(() =>
+    decodeYoloxOutput(
+      new Float32Array(100),
+      [1, 100, 85],
+      prepMeta,
+      postSpec,
+      {
+        confidenceThreshold: 0.35,
+        nmsIouThreshold: 0.45,
+        maxDetections: 100,
+        allowedClassIds: [2],
+      },
+    ),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 12. Phase 2 — YOLOXVehicleDetector with Mock Session + Classical Adapter
+// ---------------------------------------------------------------------------
+
+test('YOLOXVehicleDetector executes full pipeline with mock ONNX session and updates config without reloading', async () => {
+  let runCalls = 0;
+  let disposed = false;
+  const grid = getYoloxGridTable(416, 416, [8, 16, 32]);
+  const scale = 416 / 1280;
+
+  const mockAdapter: YoloxSessionAdapter = {
+    inputName: 'images',
+    outputName: 'output',
+    inputWidth: 416,
+    inputHeight: 416,
+    async run(_tensorData, dims) {
+      runCalls += 1;
+      assert.deepEqual(dims, [1, 3, 416, 416]);
+      const out = new Float32Array(3549 * 85);
+      // Put a Bus (class 5) at source center (640, 360), size 160x100, score 0.8 * 0.75 = 0.60
+      const idx = 500;
+      const base = idx * 85;
+      const stride = grid.strides[idx];
+      out[base + 0] = (640 * scale) / stride - grid.gridX[idx];
+      out[base + 1] = (360 * scale) / stride - grid.gridY[idx];
+      out[base + 2] = Math.log((160 * scale) / stride);
+      out[base + 3] = Math.log((100 * scale) / stride);
+      out[base + 4] = 0.8;
+      out[base + 5 + 5] = 0.75;
+      return { outputData: out, outputDims: [1, 3549, 85], inferenceMs: 12.4 };
+    },
+    async dispose() {
+      disposed = true;
+    },
+  };
+
+  const detector = new YOLOXVehicleDetector({
+    sessionAdapter: mockAdapter,
+    config: { ...DEFAULT_YOLOX_CONFIG, confidenceThreshold: 0.35 },
+  });
+
+  const rgba = makeSolidRgba(1280, 720, 40, 45, 50);
+  const res1 = await detector.detect({ rgba, sourceWidth: 1280, sourceHeight: 720 });
+  assert.equal(runCalls, 1);
+  assert.equal(res1.detections.length, 1);
+  assert.equal(res1.detections[0].className, 'Bus');
+  assert.equal(res1.inferenceMs, 12.4);
+  assert.ok(res1.preprocessMs >= 0);
+  assert.ok(res1.postprocessMs >= 0);
+
+  // Raise threshold above 0.60 without reloading session -> filters out Bus
+  detector.updateConfig({ confidenceThreshold: 0.75 });
+  const res2 = await detector.detect({ rgba, sourceWidth: 1280, sourceHeight: 720 });
+  assert.equal(runCalls, 2);
+  assert.equal(res2.detections.length, 0);
+
+  await detector.dispose();
+  assert.equal(disposed, true);
+
+  // Verify ClassicalVehicleDetector adapter labels objects honestly as 'Moving Object'
+  const classical = new ClassicalVehicleDetector();
+  assert.equal(classical.getCapabilities().supportsSemanticClassification, false);
+  const bg = makeSolidRgba(160, 90, 140, 140, 140);
+  classical.detect({ rgba: bg, analysisWidth: 160, analysisHeight: 90, settings: DAY_SETTINGS, outputWidth: 1280, outputHeight: 720 });
+  classical.detect({ rgba: bg, analysisWidth: 160, analysisHeight: 90, settings: DAY_SETTINGS, outputWidth: 1280, outputHeight: 720 });
+  const moved = makeSolidRgba(160, 90, 140, 140, 140);
+  drawRectRgba(moved, 160, 90, 60, 34, 20, 22, 220, 35, 35);
+  const cOut = classical.detect({ rgba: moved, analysisWidth: 160, analysisHeight: 90, settings: DAY_SETTINGS, outputWidth: 1280, outputHeight: 720 });
+  assert.equal(cOut.detections.length, 1);
+  assert.equal(cOut.detections[0].className, 'Moving Object');
+  assert.equal(cOut.detections[0].source, 'classical');
+  assert.equal(cOut.detections[0].confidence, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// 13. Phase 2 — Tracker Class Stability Voting & Class-Wise Vehicle Counting
+// ---------------------------------------------------------------------------
+
+test('MultiObjectTracker stabilizes vehicle class via confidence voting and VehicleCounter tracks class-wise directional totals', () => {
+  const tracker = new MultiObjectTracker({ maxDistance: 60, minHitsToConfirm: 3 });
+  const counter = new VehicleCounter();
+  const line: CountingLineConfig = { orientation: 'horizontal', position: 400 };
+
+  // Frame 1: Car (0.77) above line (cy = 340), Truck (0.85) below line (cy = 440)
+  const f1 = tracker.update([
+    { x: 200, y: 310, w: 80, h: 60, classId: 2, className: 'Car', confidence: 0.77, source: 'yolox' },
+    { x: 500, y: 400, w: 110, h: 80, classId: 7, className: 'Truck', confidence: 0.85, source: 'yolox' },
+  ]);
+  counter.evaluate(f1, 0, line, 1, 'DAY', tracker.getActiveTrackIds());
+
+  // Frame 2: Car (0.84) moves to cy = 380; Truck (0.88) moves to cy = 415
+  const f2 = tracker.update([
+    { x: 200, y: 350, w: 80, h: 60, classId: 2, className: 'Car', confidence: 0.84, source: 'yolox' },
+    { x: 500, y: 375, w: 110, h: 80, classId: 7, className: 'Truck', confidence: 0.88, source: 'yolox' },
+  ]);
+  counter.evaluate(f2, 0, line, 2, 'DAY', tracker.getActiveTrackIds());
+
+  // Frame 3: Car crosses down (cy = 420) WITH transient low-confidence flicker to Truck (0.51)!
+  // Confidence-weighted voting MUST preserve 'Car' instead of flickering to 'Truck'.
+  // Truck crosses up (cy = 380).
+  const f3 = tracker.update([
+    { x: 200, y: 390, w: 80, h: 60, classId: 7, className: 'Truck', confidence: 0.51, source: 'yolox' },
+    { x: 500, y: 340, w: 110, h: 80, classId: 7, className: 'Truck', confidence: 0.90, source: 'yolox' },
+  ]);
+
+  const carTrack = f3.find((t) => Math.abs(t.x - 200) < 5);
+  const truckTrack = f3.find((t) => Math.abs(t.x - 500) < 5);
+  assert.ok(carTrack);
+  assert.ok(truckTrack);
+  assert.equal(carTrack.className, 'Car', 'Transient low-conf Truck detection must not flip confirmed Car track');
+  assert.equal(truckTrack.className, 'Truck');
+
+  const res = counter.evaluate(f3, 0, line, 3, 'DAY', tracker.getActiveTrackIds());
+  assert.equal(res.vehicleCount, 2);
+  assert.equal(res.positiveDirectionCount, 1);
+  assert.equal(res.negativeDirectionCount, 1);
+  assert.equal(res.classCounts.Car, 1);
+  assert.equal(res.classCounts.Truck, 1);
+  assert.equal(res.directionalClassCounts.down.Car, 1);
+  assert.equal(res.directionalClassCounts.up.Truck, 1);
+  assert.equal(res.newlyCounted.find((e) => e.className === 'Car')?.direction, 'down');
+  assert.equal(res.newlyCounted.find((e) => e.className === 'Truck')?.direction, 'up');
+});
+
+// ---------------------------------------------------------------------------
+// 14. Phase 2 — PerfMonitor YOLOX Stages & Comparison Lab Export/Findings
+// ---------------------------------------------------------------------------
+
+test('PipelinePerfMonitor tracks YOLOX stage timings & skipped frames; ComparisonLab builds honest CSV & findings', () => {
+  const perf = new PipelinePerfMonitor(30, 10);
+  perf.recordFrame(60, 1000, {
+    captureMs: 2,
+    detectionMs: 52,
+    trackingMs: 1,
+    analyticsMs: 1,
+    renderingMs: 4,
+    preprocessMs: 5,
+    inferenceMs: 44,
+    postprocessMs: 3,
+  });
+  perf.recordFrame(50, 1060, {
+    captureMs: 2,
+    detectionMs: 42,
+    trackingMs: 1,
+    analyticsMs: 1,
+    renderingMs: 4,
+    preprocessMs: 3,
+    inferenceMs: 36,
+    postprocessMs: 3,
+  });
+  perf.recordSkippedFrames(3);
+
+  const snap = perf.getSnapshot(1060);
+  assert.ok(snap.yoloxStages !== null);
+  assert.equal(snap.yoloxStages.preprocessMs, 4);
+  assert.equal(snap.yoloxStages.inferenceMs, 40);
+  assert.equal(snap.yoloxStages.postprocessMs, 3);
+  assert.ok(snap.estimatedDroppedFrames >= 3);
+
+  perf.reset();
+  assert.equal(perf.getSnapshot().yoloxStages, null);
+
+  const classicalRun: ComparisonRunRecord = {
+    id: 'run-c',
+    recordedAtIso: '2026-12-15T10:00:00.000Z',
+    method: 'classical',
+    modelName: 'Adaptive Single-Gaussian',
+    executionProvider: 'canvas-cpu',
+    sourceLabel: 'traffic.mp4',
+    videoResolution: '1280×720',
+    roiRange: '25%-80%',
+    lineConfig: 'horizontal @ 58%',
+    framesProcessed: 100,
+    processingFps: 29.8,
+    avgFramePipelineMs: 4.5,
+    p95FramePipelineMs: 7.2,
+    avgInferenceMs: null,
+    modelInitMs: 0,
+    estimatedDroppedFrames: 0,
+    totalDetections: 340,
+    totalCounted: 12,
+    positiveDirectionCount: 7,
+    negativeDirectionCount: 5,
+    classCounts: { Car: 0, Truck: 0, Bus: 0, Motorcycle: 0, Bicycle: 0, 'Moving Object': 12 },
+    avgRoadOccupancyPct: 8.4,
+  };
+
+  const yoloxRun: ComparisonRunRecord = {
+    id: 'run-y',
+    recordedAtIso: '2026-12-15T10:02:00.000Z',
+    method: 'yolox',
+    modelName: 'YOLOX-Tiny (416×416)',
+    executionProvider: 'wasm',
+    sourceLabel: 'traffic.mp4',
+    videoResolution: '1280×720',
+    roiRange: '25%-80%',
+    lineConfig: 'horizontal @ 58%',
+    framesProcessed: 100,
+    processingFps: 9.2,
+    avgFramePipelineMs: 104.5,
+    p95FramePipelineMs: 128.0,
+    avgInferenceMs: 92.1,
+    modelInitMs: 620,
+    estimatedDroppedFrames: 18,
+    totalDetections: 410,
+    totalCounted: 11,
+    positiveDirectionCount: 6,
+    negativeDirectionCount: 5,
+    classCounts: { Car: 8, Truck: 2, Bus: 1, Motorcycle: 0, Bicycle: 0, 'Moving Object': 0 },
+    avgRoadOccupancyPct: null,
+  };
+
+  const csv = buildComparisonCsv([classicalRun, yoloxRun]);
+  assert.ok(csv.includes(COMPARISON_DISCLAIMER));
+  assert.ok(csv.includes('YOLOX-Tiny (416×416)'));
+  assert.ok(csv.includes('N/A'));
+
+  const findings = generateOperationalFindings(classicalRun, yoloxRun);
+  assert.ok(findings.length >= 3);
+  const combined = findings.join(' ');
+  assert.match(combined, /do not indicate ground-truth accuracy/i);
+  assert.doesNotMatch(combined, /\bmAP\b/i);
+});
+

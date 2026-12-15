@@ -1,15 +1,17 @@
 /**
  * Frame pipeline latency and throughput instrumentation.
  *
- * Measures full per-frame pipeline latency (from frame capture through CV
- * detection, tracking, analytics, and Canvas rendering) plus optional per-stage
- * timing breakdowns, independently of requestAnimationFrame cadence:
+ * Measures full per-frame pipeline latency (from frame capture through
+ * detection/inference, tracking, analytics, and Canvas rendering) plus optional
+ * per-stage timing breakdowns, independently of requestAnimationFrame cadence:
  *  - processingFps: actual processed frames per second over a sliding 1-second window
  *  - avgFramePipelineMs: rolling mean full frame-pipeline latency (ms)
  *  - p95FramePipelineMs: rolling 95th-percentile full frame-pipeline latency (ms)
  *  - estimatedDroppedFrames: estimated missed target-FPS intervals during continuous runs
  *  - stages: rolling mean durations for capture, detection, tracking, analytics,
  *    and rendering (null unless real stage timings were recorded)
+ *  - yoloxStages: rolling mean preprocess, inference, and postprocess durations
+ *    (null unless real YOLOX inference timings were recorded)
  *
  * All ring buffers are pre-allocated on construction for zero per-frame allocations.
  */
@@ -20,6 +22,9 @@ export interface FrameStageTimings {
   trackingMs: number;
   analyticsMs: number;
   renderingMs: number;
+  preprocessMs?: number;
+  inferenceMs?: number;
+  postprocessMs?: number;
 }
 
 export interface FrameStageAverages {
@@ -28,6 +33,12 @@ export interface FrameStageAverages {
   trackingMs: number;
   analyticsMs: number;
   renderingMs: number;
+}
+
+export interface YoloxStageAverages {
+  preprocessMs: number;
+  inferenceMs: number;
+  postprocessMs: number;
 }
 
 export interface PerfSnapshot {
@@ -39,6 +50,7 @@ export interface PerfSnapshot {
   totalProcessedFrames: number;
   budgetMs: number;
   stages: FrameStageAverages | null;
+  yoloxStages: YoloxStageAverages | null;
 }
 
 function sanitizeDurationMs(value: number): number {
@@ -61,6 +73,13 @@ export class PipelinePerfMonitor {
   private stageCursor = 0;
   private stageSampleCount = 0;
 
+  // Pre-allocated YOLOX sub-stage ring buffers (populated only when measured)
+  private readonly preprocessTimes: Float64Array;
+  private readonly inferenceTimes: Float64Array;
+  private readonly postprocessTimes: Float64Array;
+  private yoloxCursor = 0;
+  private yoloxSampleCount = 0;
+
   private cursor = 0;
   private sampleCount = 0;
   private totalProcessedFrames = 0;
@@ -80,6 +99,10 @@ export class PipelinePerfMonitor {
     this.trackingTimes = new Float64Array(this.windowSize);
     this.analyticsTimes = new Float64Array(this.windowSize);
     this.renderingTimes = new Float64Array(this.windowSize);
+
+    this.preprocessTimes = new Float64Array(this.windowSize);
+    this.inferenceTimes = new Float64Array(this.windowSize);
+    this.postprocessTimes = new Float64Array(this.windowSize);
   }
 
   /**
@@ -104,8 +127,6 @@ export class PipelinePerfMonitor {
 
     if (this.lastTimestampMs !== null) {
       const deltaMs = safeNowMs - this.lastTimestampMs;
-      // Only treat gaps shorter than 2 seconds as active-run frame drops;
-      // longer gaps indicate tab backgrounding or explicit pauses.
       if (deltaMs > 0 && deltaMs < 2000) {
         if (deltaMs > this.budgetMs * 1.5) {
           this.estimatedDroppedFrames += Math.max(
@@ -137,11 +158,41 @@ export class PipelinePerfMonitor {
       if (this.stageSampleCount < this.windowSize) {
         this.stageSampleCount += 1;
       }
+
+      if (
+        stages.preprocessMs !== undefined &&
+        stages.inferenceMs !== undefined &&
+        stages.postprocessMs !== undefined
+      ) {
+        this.preprocessTimes[this.yoloxCursor] = sanitizeDurationMs(
+          stages.preprocessMs,
+        );
+        this.inferenceTimes[this.yoloxCursor] = sanitizeDurationMs(
+          stages.inferenceMs,
+        );
+        this.postprocessTimes[this.yoloxCursor] = sanitizeDurationMs(
+          stages.postprocessMs,
+        );
+        this.yoloxCursor = (this.yoloxCursor + 1) % this.windowSize;
+        if (this.yoloxSampleCount < this.windowSize) {
+          this.yoloxSampleCount += 1;
+        }
+      }
     }
 
     this.totalProcessedFrames += 1;
     this.lastTimestampMs = safeNowMs;
     this.lastFramePipelineMs = safePipelineMs;
+  }
+
+  /**
+   * Records explicitly skipped/dropped frames (for example, stale frames skipped
+   * while an asynchronous YOLOX inference call is still in flight).
+   */
+  recordSkippedFrames(count = 1): void {
+    if (Number.isFinite(count) && count > 0) {
+      this.estimatedDroppedFrames += Math.floor(count);
+    }
   }
 
   /**
@@ -159,6 +210,7 @@ export class PipelinePerfMonitor {
         totalProcessedFrames: this.totalProcessedFrames,
         budgetMs: Number(this.budgetMs.toFixed(1)),
         stages: null,
+        yoloxStages: null,
       };
     }
 
@@ -204,6 +256,24 @@ export class PipelinePerfMonitor {
       };
     }
 
+    let yoloxStages: YoloxStageAverages | null = null;
+    if (this.yoloxSampleCount > 0) {
+      let preSum = 0;
+      let infSum = 0;
+      let postSum = 0;
+      for (let i = 0; i < this.yoloxSampleCount; i++) {
+        preSum += this.preprocessTimes[i];
+        infSum += this.inferenceTimes[i];
+        postSum += this.postprocessTimes[i];
+      }
+      const n = this.yoloxSampleCount;
+      yoloxStages = {
+        preprocessMs: Number((preSum / n).toFixed(2)),
+        inferenceMs: Number((infSum / n).toFixed(2)),
+        postprocessMs: Number((postSum / n).toFixed(2)),
+      };
+    }
+
     return {
       processingFps: Number(processingFps.toFixed(1)),
       avgFramePipelineMs: Number(avgFramePipelineMs.toFixed(2)),
@@ -213,6 +283,7 @@ export class PipelinePerfMonitor {
       totalProcessedFrames: this.totalProcessedFrames,
       budgetMs: Number(this.budgetMs.toFixed(1)),
       stages,
+      yoloxStages,
     };
   }
 
@@ -260,10 +331,15 @@ export class PipelinePerfMonitor {
     this.trackingTimes.fill(0);
     this.analyticsTimes.fill(0);
     this.renderingTimes.fill(0);
+    this.preprocessTimes.fill(0);
+    this.inferenceTimes.fill(0);
+    this.postprocessTimes.fill(0);
     this.cursor = 0;
     this.sampleCount = 0;
     this.stageCursor = 0;
     this.stageSampleCount = 0;
+    this.yoloxCursor = 0;
+    this.yoloxSampleCount = 0;
     this.totalProcessedFrames = 0;
     this.estimatedDroppedFrames = 0;
     this.lastTimestampMs = null;

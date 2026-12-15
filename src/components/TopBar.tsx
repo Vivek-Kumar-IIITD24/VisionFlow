@@ -2,15 +2,18 @@ import React, { useRef } from 'react';
 import { Upload } from 'lucide-react';
 
 export type InspectorTab = 'parameters' | 'detections';
+export type TopBarSection = 'live' | InspectorTab | 'comparison';
 
 interface TopBarProps {
-  activeSection: 'live' | InspectorTab;
-  onSelectSection: (section: 'live' | InspectorTab) => void;
+  activeSection: TopBarSection;
+  comparisonRunCount: number;
+  onSelectSection: (section: TopBarSection) => void;
   onUploadFile: (file: File) => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   activeSection,
+  comparisonRunCount,
   onSelectSection,
   onUploadFile,
 }) => {
@@ -24,9 +27,22 @@ export const TopBar: React.FC<TopBarProps> = ({
     }
   };
 
+  const navItems: Array<{ id: TopBarSection; label: string }> = [
+    { id: 'live', label: 'Live Pipeline' },
+    { id: 'parameters', label: 'Parameters' },
+    { id: 'detections', label: 'Event Log' },
+    {
+      id: 'comparison',
+      label:
+        comparisonRunCount > 0
+          ? `Comparison Lab (${comparisonRunCount})`
+          : 'Comparison Lab',
+    },
+  ];
+
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0B0F17]/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-4 py-3.5 sm:px-6">
+      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
         {/* Zone 1: Single-element brand wordmark */}
         <a
           href="#viewport"
@@ -44,39 +60,20 @@ export const TopBar: React.FC<TopBarProps> = ({
           aria-label="Primary"
           className="hidden items-center gap-6 text-sm font-medium md:flex"
         >
-          <button
-            type="button"
-            onClick={() => onSelectSection('live')}
-            className={`whitespace-nowrap shrink-0 py-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400 ${
-              activeSection === 'live'
-                ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            Live Pipeline
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectSection('parameters')}
-            className={`whitespace-nowrap shrink-0 py-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400 ${
-              activeSection === 'parameters'
-                ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            Parameters
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectSection('detections')}
-            className={`whitespace-nowrap shrink-0 py-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400 ${
-              activeSection === 'detections'
-                ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            Event Log
-          </button>
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectSection(item.id)}
+              className={`whitespace-nowrap shrink-0 py-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400 ${
+                activeSection === item.id
+                  ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
         </nav>
 
         {/* Zone 3: Single primary CTA */}
@@ -98,6 +95,34 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span>Upload Video</span>
           </button>
         </div>
+      </div>
+
+      {/* Mobile workspace switcher (Live Pipeline vs Comparison Lab) */}
+      <div className="flex items-center gap-1 border-t border-slate-800/80 px-4 py-1.5 md:hidden">
+        <button
+          type="button"
+          onClick={() => onSelectSection('live')}
+          className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
+            activeSection !== 'comparison'
+              ? 'bg-slate-800 text-slate-50'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          Live Pipeline
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectSection('comparison')}
+          className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
+            activeSection === 'comparison'
+              ? 'bg-slate-800 text-slate-50'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          {comparisonRunCount > 0
+            ? `Comparison Lab (${comparisonRunCount})`
+            : 'Comparison Lab'}
+        </button>
       </div>
     </header>
   );

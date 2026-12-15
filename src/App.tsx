@@ -13,7 +13,6 @@ import {
   type VideoSourceId,
 } from './core/config';
 import { analyzeScene } from './core/sceneAnalyzer';
-import { AdaptiveGaussianBackgroundSubtractor } from './core/detector';
 import {
   MultiObjectTracker,
   VehicleCounter,
@@ -48,12 +47,36 @@ import {
   type FrameStageTimings,
   type PerfSnapshot,
 } from './core/perfMonitor';
+import {
+  DEFAULT_YOLOX_CONFIG,
+  validateYoloxConfig,
+  type DetectionMethod,
+  type VehicleDetection,
+  type YoloxRuntimeConfig,
+} from './core/detection/VehicleDetector';
+import { ClassicalVehicleDetector } from './core/detection/ClassicalVehicleDetector';
+import { YOLOXVehicleDetector } from './core/detection/YOLOXVehicleDetector';
+import type { ModelStateSnapshot } from './core/detection/modelManager';
+import {
+  createEmptyClassCounts,
+  type VehicleClassName,
+} from './core/detection/cocoClasses';
+import { YOLOX_TINY_MANIFEST } from './core/detection/modelManifest';
+import {
+  buildComparisonCsv,
+  type ComparisonRunRecord,
+} from './core/comparisonLab';
 import { drawVisionOverlays, type OverlayOptions } from './utils/uiDraw';
-import { TopBar, type InspectorTab } from './components/TopBar';
+import {
+  TopBar,
+  type InspectorTab,
+  type TopBarSection,
+} from './components/TopBar';
 import { MetricsBar } from './components/MetricsBar';
 import { PipelineControls } from './components/PipelineControls';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { ViewportPromptOverlay } from './components/ViewportPromptOverlay';
+import { ComparisonLabPanel } from './components/ComparisonLabPanel';
 
 const TARGET_FPS = 30;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
@@ -67,11 +90,68 @@ const INITIAL_PERF: PerfSnapshot = {
   totalProcessedFrames: 0,
   budgetMs: Number(FRAME_INTERVAL_MS.toFixed(1)),
   stages: null,
+  yoloxStages: null,
 };
 
+const INITIAL_MODEL_STATE: ModelStateSnapshot = {
+  status: 'not_loaded',
+  modelName: YOLOX_TINY_MANIFEST.name,
+  fileSizeBytes: YOLOX_TINY_MANIFEST.fileSizeBytes,
+  downloadedBytes: 0,
+  downloadProgressPct: null,
+  activeProvider: null,
+  webGpuAvailable: null,
+  initDurationMs: null,
+  inputWidth: YOLOX_TINY_MANIFEST.preprocessing.inputWidth,
+  inputHeight: YOLOX_TINY_MANIFEST.preprocessing.inputHeight,
+  sourceType: 'remote_manifest',
+  errorMessage: null,
+  providerNote: null,
+};
+
+function getSourceDisplayName(
+  sourceId: VideoSourceId,
+  uploadedFileName: string | null,
+): string {
+  switch (sourceId) {
+    case 'upload':
+      return uploadedFileName ?? 'Uploaded Video (none)';
+    case 'night_highway':
+      return 'Night Highway (Sample)';
+    case 'day_highway':
+      return 'Day Highway (Sample)';
+    case 'rush_hour':
+      return 'Rush Hour (Sample)';
+    case 'webcam':
+      return 'Webcam';
+  }
+}
+
+function toTrackerDetections(detections: readonly VehicleDetection[]) {
+  return detections.map((d) => ({
+    x: d.x,
+    y: d.y,
+    w: d.width,
+    h: d.height,
+    area: d.area,
+    classId: d.classId,
+    className: d.className,
+    confidence: d.confidence,
+    source: d.source,
+  }));
+}
+
 export function App() {
-  // Core UI state — Uploaded Video is the default input; camera is never requested automatically
+  // Core UI state — Uploaded Video is default; camera is never requested automatically
   const [appState, setAppState] = useState<AppState>(AppState.Ready);
+  const [detectionMethod, setDetectionMethod] =
+    useState<DetectionMethod>('classical');
+  const [yoloxConfig, setYoloxConfig] = useState<YoloxRuntimeConfig>({
+    ...DEFAULT_YOLOX_CONFIG,
+  });
+  const [modelState, setModelState] =
+    useState<ModelStateSnapshot>(INITIAL_MODEL_STATE);
+  const [minTrackHits, setMinTrackHits] = useState<number>(3);
 
   const [sourceId, setSourceId] = useState<VideoSourceId>('upload');
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
@@ -90,20 +170,29 @@ export function App() {
   const [vehicleCount, setVehicleCount] = useState<number>(0);
   const [positiveDirCount, setPositiveDirCount] = useState<number>(0);
   const [negativeDirCount, setNegativeDirCount] = useState<number>(0);
-  const [avgRoadOccupancyPct, setAvgRoadOccupancyPct] = useState<number>(0);
+  const [classCounts, setClassCounts] = useState<Record<VehicleClassName, number>>(
+    createEmptyClassCounts,
+  );
+  const [avgRoadOccupancyPct, setAvgRoadOccupancyPct] = useState<number | null>(0);
   const [occupancyLevel, setOccupancyLevel] = useState<OccupancyLevel>('Free');
-  const [avgMotionIndex, setAvgMotionIndex] = useState<number>(0);
+  const [avgMotionIndex, setAvgMotionIndex] = useState<number | null>(0);
   const [motionHistory, setMotionHistory] = useState<number[]>([]);
   const [activeTracks, setActiveTracks] = useState<number>(0);
   const [frameIndex, setFrameIndex] = useState<number>(0);
   const [events, setEvents] = useState<CountedVehicleEvent[]>([]);
   const [perfSnapshot, setPerfSnapshot] = useState<PerfSnapshot>(INITIAL_PERF);
 
+  const [comparisonRuns, setComparisonRuns] = useState<ComparisonRunRecord[]>([]);
+  const [justRecordedNotice, setJustRecordedNotice] = useState<boolean>(false);
+
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('parameters');
-  const [activeNav, setActiveNav] = useState<'live' | InspectorTab>('live');
+  const [activeNav, setActiveNav] = useState<TopBarSection>('live');
 
   const [overlays, setOverlays] = useState<OverlayOptions>({
     showBoxes: true,
+    showClassLabels: true,
+    showConfidence: true,
+    showTrackIds: true,
     showRoiAndLine: true,
     showFgMask: false,
     showTrails: true,
@@ -123,8 +212,11 @@ export function App() {
   const simulatorRef = useRef<HighwayTrafficSimulator>(
     new HighwayTrafficSimulator('night_highway'),
   );
-  const detectorRef = useRef<AdaptiveGaussianBackgroundSubtractor>(
-    new AdaptiveGaussianBackgroundSubtractor(),
+  const classicalDetectorRef = useRef<ClassicalVehicleDetector>(
+    new ClassicalVehicleDetector(),
+  );
+  const yoloxDetectorRef = useRef<YOLOXVehicleDetector>(
+    new YOLOXVehicleDetector({ config: DEFAULT_YOLOX_CONFIG }),
   );
   const trackerRef = useRef<MultiObjectTracker>(new MultiObjectTracker());
   const counterRef = useRef<VehicleCounter>(new VehicleCounter());
@@ -134,7 +226,8 @@ export function App() {
   const perfMonitorRef = useRef<PipelinePerfMonitor>(
     new PipelinePerfMonitor(TARGET_FPS, 60),
   );
-  // Pre-allocated scratch object reused each frame to avoid per-frame GC allocations
+
+  // Pre-allocated timing scratch object reused each frame
   const stageTimingsRef = useRef<FrameStageTimings>({
     captureMs: 0,
     detectionMs: 0,
@@ -143,13 +236,16 @@ export function App() {
     renderingMs: 0,
   });
 
-  // Mutable live pipeline state accessed inside requestAnimationFrame
+  // Mutable live pipeline state accessed inside requestAnimationFrame & async callbacks
   const appStateRef = useRef<AppState>(appState);
+  const detectionMethodRef = useRef<DetectionMethod>(detectionMethod);
+  const yoloxConfigRef = useRef<YoloxRuntimeConfig>(yoloxConfig);
   const sourceIdRef = useRef<VideoSourceId>(sourceId);
   const settingsRef = useRef<SceneSettings>(settings);
   const modeOverrideRef = useRef<SceneModeOverride>(modeOverride);
   const overlaysRef = useRef<OverlayOptions>(overlays);
   const frameCountRef = useRef<number>(0);
+  const totalDetectionsRef = useRef<number>(0);
   const lineFlashRef = useRef<number>(0);
   const lastBoxesRef = useRef<TrackedBox[]>([]);
   const lastMaskRef = useRef<{
@@ -157,15 +253,28 @@ export function App() {
     width: number;
     height: number;
   }>({ mask: null, width: 0, height: 0 });
-  const lastOccupancyRef = useRef<number>(0);
-  const lastMotionIndexRef = useRef<number>(0);
+  const lastOccupancyRef = useRef<number | null>(0);
+  const lastMotionIndexRef = useRef<number | null>(0);
   const hasAutoConfiguredRef = useRef<boolean>(false);
   const webcamRequestIdRef = useRef<number>(0);
+
+  // Async YOLOX inference coordination (non-overlapping, latest-frame-wins, stale cancellation)
+  const inferenceInFlightRef = useRef<boolean>(false);
+  const runGenerationRef = useRef<number>(0);
+  const yoloxTickCounterRef = useRef<number>(0);
 
   // Keep refs synced with latest React state
   useEffect(() => {
     appStateRef.current = appState;
   }, [appState]);
+
+  useEffect(() => {
+    detectionMethodRef.current = detectionMethod;
+  }, [detectionMethod]);
+
+  useEffect(() => {
+    yoloxConfigRef.current = yoloxConfig;
+  }, [yoloxConfig]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -178,6 +287,18 @@ export function App() {
   useEffect(() => {
     overlaysRef.current = overlays;
   }, [overlays]);
+
+  // Subscribe to real YOLOX model lifecycle updates & dispose session on unmount
+  useEffect(() => {
+    const detector = yoloxDetectorRef.current;
+    const unsubscribe = detector.subscribeModelState((snap) => {
+      setModelState(snap);
+    });
+    return () => {
+      unsubscribe();
+      void detector.dispose();
+    };
+  }, []);
 
   const revokeUploadedUrl = useCallback(() => {
     if (uploadedUrlRef.current) {
@@ -233,22 +354,18 @@ export function App() {
   }, []);
 
   /**
-   * Renders the current source frame into sourceCanvas + downscales into
-   * analysisCanvas, returning the RGBA ImageData for CV processing.
+   * Renders the current source frame at full 1280x720 resolution into sourceCanvas.
+   * Returns true if a valid frame was drawn.
    */
-  const captureSourceFrame = useCallback(
-    (advanceSimulation: boolean): Uint8ClampedArray | null => {
+  const renderSourceToFullCanvas = useCallback(
+    (advanceSimulation: boolean): boolean => {
       ensureOffscreenCanvases();
       const srcCanvas = sourceCanvasRef.current;
-      const anaCanvas = analysisCanvasRef.current;
-      if (!srcCanvas || !anaCanvas) return null;
-
+      if (!srcCanvas) return false;
       const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
-      const anaCtx = anaCanvas.getContext('2d', { willReadFrequently: true });
-      if (!srcCtx || !anaCtx) return null;
+      if (!srcCtx) return false;
 
       const curSource = sourceIdRef.current;
-
       if (
         curSource === 'night_highway' ||
         curSource === 'day_highway' ||
@@ -258,33 +375,58 @@ export function App() {
           simulatorRef.current.step();
         }
         simulatorRef.current.render(srcCtx);
-      } else {
-        const video = videoElementRef.current;
-        if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
-          srcCtx.fillStyle = '#0B0F17';
-          srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
-          return null;
-        }
-        srcCtx.fillStyle = '#0B0F17';
-        srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        const scale = Math.min(PROCESS_WIDTH / vw, PROCESS_HEIGHT / vh);
-        const dw = vw * scale;
-        const dh = vh * scale;
-        const dx = (PROCESS_WIDTH - dw) / 2;
-        const dy = (PROCESS_HEIGHT - dh) / 2;
-        srcCtx.drawImage(video, dx, dy, dw, dh);
+        return true;
       }
 
-      anaCtx.drawImage(srcCanvas, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
-      return anaCtx.getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT).data;
+      const video = videoElementRef.current;
+      if (
+        !video ||
+        video.readyState < 2 ||
+        video.videoWidth <= 0 ||
+        video.videoHeight <= 0
+      ) {
+        srcCtx.fillStyle = '#0B0F17';
+        srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
+        return false;
+      }
+
+      srcCtx.fillStyle = '#0B0F17';
+      srcCtx.fillRect(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const scale = Math.min(PROCESS_WIDTH / vw, PROCESS_HEIGHT / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      const dx = (PROCESS_WIDTH - dw) / 2;
+      const dy = (PROCESS_HEIGHT - dh) / 2;
+      srcCtx.drawImage(video, dx, dy, dw, dh);
+      return true;
     },
     [ensureOffscreenCanvases],
   );
 
   /**
-   * Draws sourceCanvas + CV overlays onto the visible 1280x720 display canvas.
+   * Renders full-resolution frame and downscales to 320x180 RGBA buffer for
+   * Classical CV background subtraction & scene luma analysis.
+   */
+  const captureClassicalRgba = useCallback(
+    (advanceSimulation: boolean): Uint8ClampedArray | null => {
+      const ok = renderSourceToFullCanvas(advanceSimulation);
+      if (!ok) return null;
+      const srcCanvas = sourceCanvasRef.current;
+      const anaCanvas = analysisCanvasRef.current;
+      if (!srcCanvas || !anaCanvas) return null;
+      const anaCtx = anaCanvas.getContext('2d', { willReadFrequently: true });
+      if (!anaCtx) return null;
+
+      anaCtx.drawImage(srcCanvas, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+      return anaCtx.getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT).data;
+    },
+    [renderSourceToFullCanvas],
+  );
+
+  /**
+   * Draws sourceCanvas + unified CV/YOLOX overlays onto visible 1280x720 canvas.
    */
   const paintDisplayCanvas = useCallback(() => {
     const display = displayCanvasRef.current;
@@ -295,18 +437,20 @@ export function App() {
     if (!ctx) return;
 
     ctx.drawImage(srcCanvas, 0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
+    const isYolox = detectionMethodRef.current === 'yolox';
     drawVisionOverlays({
       ctx,
       settings: settingsRef.current,
       mode: settingsRef.current.mode,
+      detectionMethod: detectionMethodRef.current,
       vehicleCount: counterRef.current.vehicleCount,
-      avgRoadOccupancyPct: lastOccupancyRef.current,
-      avgMotionIndex: lastMotionIndexRef.current,
+      avgRoadOccupancyPct: isYolox ? null : lastOccupancyRef.current,
+      avgMotionIndex: isYolox ? null : lastMotionIndexRef.current,
       appState: appStateRef.current,
       boxes: lastBoxesRef.current,
       trails: trackerRef.current.trails,
       lineFlashFrames: lineFlashRef.current,
-      roiMask: lastMaskRef.current.mask,
+      roiMask: isYolox ? null : lastMaskRef.current.mask,
       maskWidth: lastMaskRef.current.width,
       maskHeight: lastMaskRef.current.height,
       options: overlaysRef.current,
@@ -314,14 +458,26 @@ export function App() {
   }, []);
 
   /**
-   * Processes a single frame end-to-end and records Frame Pipeline Latency
-   * (broken down into capture, detection, tracking, analytics, and rendering)
-   * plus Processing FPS in PipelinePerfMonitor.
+   * Builds the current CountingLineConfig from active settings.
    */
-  const processSingleFrame = useCallback(
+  const buildCountingLineConfig = useCallback(
+    (activeSettings: SceneSettings): CountingLineConfig => ({
+      orientation: activeSettings.lineOrientation,
+      position:
+        activeSettings.lineOrientation === 'horizontal'
+          ? Math.round(PROCESS_HEIGHT * activeSettings.lineRatio)
+          : Math.round(PROCESS_WIDTH * activeSettings.lineRatio),
+    }),
+    [],
+  );
+
+  /**
+   * METHOD A — Classical CV synchronous frame pipeline.
+   */
+  const processClassicalFrame = useCallback(
     (advanceSource: boolean, forceSyncUi = false) => {
       const t0 = performance.now();
-      const rgba = captureSourceFrame(advanceSource);
+      const rgba = captureClassicalRgba(advanceSource);
       const tCaptureEnd = performance.now();
 
       if (!rgba) {
@@ -329,7 +485,6 @@ export function App() {
         return;
       }
 
-      // Auto-configure Day/Night scene profile from the first frame of a stream
       if (!hasAutoConfiguredRef.current) {
         hasAutoConfiguredRef.current = true;
         const analysis = analyzeScene(rgba, modeOverrideRef.current);
@@ -343,43 +498,38 @@ export function App() {
         frameCountRef.current += 1;
         const activeSettings = settingsRef.current;
 
-        // 1. Adaptive single-Gaussian background subtraction + morphology + connected components
+        // 1. Adaptive single-Gaussian background subtraction (full-frame boxes)
         const tDetStart = performance.now();
-        const detOut = detectorRef.current.detect(
+        const detOut = classicalDetectorRef.current.detect({
           rgba,
-          ANALYSIS_WIDTH,
-          ANALYSIS_HEIGHT,
-          activeSettings,
-          PROCESS_WIDTH,
-          PROCESS_HEIGHT,
-        );
+          analysisWidth: ANALYSIS_WIDTH,
+          analysisHeight: ANALYSIS_HEIGHT,
+          settings: activeSettings,
+          outputWidth: PROCESS_WIDTH,
+          outputHeight: PROCESS_HEIGHT,
+        });
         const tDetEnd = performance.now();
 
+        totalDetectionsRef.current += detOut.detections.length;
+
         lastMaskRef.current = {
-          mask: detOut.roiMask,
-          width: detOut.roiWidth,
-          height: detOut.roiHeight,
+          mask: detOut.rawOutput.roiMask,
+          width: detOut.rawOutput.roiWidth,
+          height: detOut.rawOutput.roiHeight,
         };
 
-        // 2. Multi-object tracking (constant-velocity prediction + IoU/distance Hungarian assignment)
+        // 2. Shared Hungarian multi-object tracker (full-frame coordinates)
         const trackedRaw = trackerRef.current.update(
-          detOut.detections,
+          toTrackerDetections(detOut.detections),
           activeSettings.maxTrackDistance,
         );
         const tTrackEnd = performance.now();
 
-        // 3. Analytics: directional line-crossing evaluation + Road Occupancy (%) & Motion Index
-        const roiY1 = Math.round(PROCESS_HEIGHT * activeSettings.roiStart);
-        const lineConfig: CountingLineConfig = {
-          orientation: activeSettings.lineOrientation,
-          position:
-            activeSettings.lineOrientation === 'horizontal'
-              ? Math.round(PROCESS_HEIGHT * activeSettings.lineRatio)
-              : Math.round(PROCESS_WIDTH * activeSettings.lineRatio),
-        };
+        // 3. Shared directional vehicle counter (roiY1 = 0 because detections are full-frame)
+        const lineConfig = buildCountingLineConfig(activeSettings);
         const evalResult = counterRef.current.evaluate(
           trackedRaw,
-          roiY1,
+          0,
           lineConfig,
           frameCountRef.current,
           activeSettings.mode,
@@ -395,11 +545,11 @@ export function App() {
         }
 
         const metrics = motionRef.current.update(
-          detOut.roiGray,
-          detOut.roiWidth,
-          detOut.roiHeight,
-          detOut.roiMask,
-          detOut.foregroundPixelCount,
+          detOut.rawOutput.roiGray,
+          detOut.rawOutput.roiWidth,
+          detOut.rawOutput.roiHeight,
+          detOut.rawOutput.roiMask,
+          detOut.rawOutput.foregroundPixelCount,
         );
         lastOccupancyRef.current = metrics.avgRoadOccupancyPct;
         lastMotionIndexRef.current = metrics.avgMotionIndex;
@@ -415,14 +565,12 @@ export function App() {
         stages.trackingMs = tTrackEnd - tDetEnd;
         stages.analyticsMs = tAnalyticsEnd - tTrackEnd;
         stages.renderingMs = tRenderEnd - tAnalyticsEnd;
+        stages.preprocessMs = undefined;
+        stages.inferenceMs = undefined;
+        stages.postprocessMs = undefined;
 
-        perfMonitorRef.current.recordFrame(
-          tRenderEnd - t0,
-          tRenderEnd,
-          stages,
-        );
+        perfMonitorRef.current.recordFrame(tRenderEnd - t0, tRenderEnd, stages);
 
-        // Sync React telemetry (immediately on count change or every 3 frames)
         if (
           forceSyncUi ||
           evalResult.newlyCounted.length > 0 ||
@@ -431,6 +579,7 @@ export function App() {
           setVehicleCount(evalResult.vehicleCount);
           setPositiveDirCount(evalResult.positiveDirectionCount);
           setNegativeDirCount(evalResult.negativeDirectionCount);
+          setClassCounts(evalResult.classCounts);
           setAvgRoadOccupancyPct(metrics.avgRoadOccupancyPct);
           setOccupancyLevel(metrics.occupancyLevel);
           setAvgMotionIndex(metrics.avgMotionIndex);
@@ -449,25 +598,192 @@ export function App() {
 
       paintDisplayCanvas();
     },
-    [captureSourceFrame, paintDisplayCanvas],
+    [buildCountingLineConfig, captureClassicalRgba, paintDisplayCanvas],
   );
 
   /**
-   * Resets CV state, counts, and background model while preserving selected source.
+   * METHOD B — Asynchronous non-overlapping YOLOX ONNX Runtime frame pipeline.
+   * Captures full-resolution 1280x720 source canvas, runs real ONNX inference,
+   * discards stale results on source/detector switch, and feeds detections into
+   * the shared Hungarian tracker and directional/class-wise counter.
+   */
+  const runYoloxFrameAsync = useCallback(
+    async (advanceSource: boolean, forceSyncUi = false): Promise<void> => {
+      if (inferenceInFlightRef.current) {
+        if (advanceSource) {
+          perfMonitorRef.current.recordSkippedFrames(1);
+        }
+        return;
+      }
+
+      const t0 = performance.now();
+      const ok = renderSourceToFullCanvas(advanceSource);
+      const tCaptureEnd = performance.now();
+
+      if (!ok) {
+        paintDisplayCanvas();
+        return;
+      }
+
+      if (!advanceSource) {
+        paintDisplayCanvas();
+        return;
+      }
+
+      const detector = yoloxDetectorRef.current;
+      if (!detector.isReady()) {
+        // Never silently fall back to Classical CV while YOLOX mode is active
+        paintDisplayCanvas();
+        return;
+      }
+
+      const srcCanvas = sourceCanvasRef.current;
+      if (!srcCanvas) return;
+
+      const gen = runGenerationRef.current;
+      const activeSettings = settingsRef.current;
+      const roiBounds = {
+        y1: Math.round(PROCESS_HEIGHT * activeSettings.roiStart),
+        y2: Math.round(PROCESS_HEIGHT * activeSettings.roiEnd),
+      };
+
+      inferenceInFlightRef.current = true;
+
+      try {
+        const detRes = await detector.detect({
+          sourceCanvas: srcCanvas,
+          roiBounds,
+        });
+
+        // Cancel stale result if detector/source/reset changed mid-inference
+        if (
+          gen !== runGenerationRef.current ||
+          detectionMethodRef.current !== 'yolox'
+        ) {
+          return;
+        }
+
+        frameCountRef.current += 1;
+        totalDetectionsRef.current += detRes.detections.length;
+
+        const tTrackStart = performance.now();
+        const trackedRaw = trackerRef.current.update(
+          toTrackerDetections(detRes.detections),
+          activeSettings.maxTrackDistance,
+        );
+        const tTrackEnd = performance.now();
+
+        const lineConfig = buildCountingLineConfig(activeSettings);
+        const evalResult = counterRef.current.evaluate(
+          trackedRaw,
+          0,
+          lineConfig,
+          frameCountRef.current,
+          activeSettings.mode,
+          trackerRef.current.getActiveTrackIds(),
+        );
+        const tAnalyticsEnd = performance.now();
+
+        lastBoxesRef.current = evalResult.boxes;
+        lastOccupancyRef.current = null;
+        lastMotionIndexRef.current = null;
+
+        if (evalResult.lineCrossed) {
+          lineFlashRef.current = 8;
+        } else if (lineFlashRef.current > 0) {
+          lineFlashRef.current -= 1;
+        }
+
+        paintDisplayCanvas();
+        const tRenderEnd = performance.now();
+
+        const stages = stageTimingsRef.current;
+        stages.captureMs = tCaptureEnd - t0;
+        stages.detectionMs =
+          detRes.preprocessMs + detRes.inferenceMs + detRes.postprocessMs;
+        stages.trackingMs = tTrackEnd - tTrackStart;
+        stages.analyticsMs = tAnalyticsEnd - tTrackEnd;
+        stages.renderingMs = tRenderEnd - tAnalyticsEnd;
+        stages.preprocessMs = detRes.preprocessMs;
+        stages.inferenceMs = detRes.inferenceMs;
+        stages.postprocessMs = detRes.postprocessMs;
+
+        perfMonitorRef.current.recordFrame(tRenderEnd - t0, tRenderEnd, stages);
+
+        if (
+          forceSyncUi ||
+          evalResult.newlyCounted.length > 0 ||
+          frameCountRef.current % 2 === 0 ||
+          frameCountRef.current <= 3
+        ) {
+          setVehicleCount(evalResult.vehicleCount);
+          setPositiveDirCount(evalResult.positiveDirectionCount);
+          setNegativeDirCount(evalResult.negativeDirectionCount);
+          setClassCounts(evalResult.classCounts);
+          setAvgRoadOccupancyPct(null);
+          setAvgMotionIndex(null);
+          setActiveTracks(evalResult.boxes.length);
+          setFrameIndex(frameCountRef.current);
+          setPerfSnapshot(perfMonitorRef.current.getSnapshot(tRenderEnd));
+          if (evalResult.newlyCounted.length > 0) {
+            setEvents((prev) =>
+              [...evalResult.newlyCounted, ...prev].slice(0, 120),
+            );
+          }
+        }
+      } catch (err) {
+        if (gen !== runGenerationRef.current) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'YOLOX inference failed unexpectedly.';
+        setStreamError(`YOLOX inference error: ${msg}`);
+        setAppState(AppState.Paused);
+        appStateRef.current = AppState.Paused;
+      } finally {
+        inferenceInFlightRef.current = false;
+      }
+    },
+    [buildCountingLineConfig, paintDisplayCanvas, renderSourceToFullCanvas],
+  );
+
+  /**
+   * Initializes the YOLOX ONNX model cleanly with error handling.
+   */
+  const initializeYoloxModel = useCallback(async () => {
+    setStreamError(null);
+    try {
+      await yoloxDetectorRef.current.initialize();
+    } catch {
+      // ModelManager already emits detailed error state to InspectorSidebar
+    }
+  }, []);
+
+  /**
+   * Resets CV state, counts, and tracking history while preserving selected source
+   * and loaded ONNX model session.
    */
   const resetPipelineState = useCallback(
     (nextState: AppState = AppState.Ready, reconfigureScene = true) => {
-      detectorRef.current.reset();
+      runGenerationRef.current += 1;
+      yoloxTickCounterRef.current = 0;
+
+      classicalDetectorRef.current.reset();
+      yoloxDetectorRef.current.reset();
       trackerRef.current.reset();
       counterRef.current.reset();
       motionRef.current.reset();
       perfMonitorRef.current.reset();
+
       frameCountRef.current = 0;
+      totalDetectionsRef.current = 0;
       lineFlashRef.current = 0;
       lastBoxesRef.current = [];
       lastMaskRef.current = { mask: null, width: 0, height: 0 };
-      lastOccupancyRef.current = 0;
-      lastMotionIndexRef.current = 0;
+
+      const isYolox = detectionMethodRef.current === 'yolox';
+      lastOccupancyRef.current = isYolox ? null : 0;
+      lastMotionIndexRef.current = isYolox ? null : 0;
       if (reconfigureScene) {
         hasAutoConfiguredRef.current = false;
       }
@@ -475,9 +791,10 @@ export function App() {
       setVehicleCount(0);
       setPositiveDirCount(0);
       setNegativeDirCount(0);
-      setAvgRoadOccupancyPct(0);
+      setClassCounts(createEmptyClassCounts());
+      setAvgRoadOccupancyPct(isYolox ? null : 0);
       setOccupancyLevel('Free');
-      setAvgMotionIndex(0);
+      setAvgMotionIndex(isYolox ? null : 0);
       setMotionHistory([]);
       setActiveTracks(0);
       setFrameIndex(0);
@@ -493,7 +810,7 @@ export function App() {
         curSource === 'rush_hour'
       ) {
         simulatorRef.current.reset();
-        const rgba = captureSourceFrame(false);
+        const rgba = captureClassicalRgba(false);
         if (rgba) {
           if (reconfigureScene) {
             hasAutoConfiguredRef.current = true;
@@ -503,14 +820,16 @@ export function App() {
             settingsRef.current = analysis.settings;
             setSettings(analysis.settings);
           }
-          detectorRef.current.detect(
-            rgba,
-            ANALYSIS_WIDTH,
-            ANALYSIS_HEIGHT,
-            settingsRef.current,
-            PROCESS_WIDTH,
-            PROCESS_HEIGHT,
-          );
+          if (!isYolox) {
+            classicalDetectorRef.current.detect({
+              rgba,
+              analysisWidth: ANALYSIS_WIDTH,
+              analysisHeight: ANALYSIS_HEIGHT,
+              settings: settingsRef.current,
+              outputWidth: PROCESS_WIDTH,
+              outputHeight: PROCESS_HEIGHT,
+            });
+          }
         }
         paintDisplayCanvas();
       } else if (curSource === 'upload' && videoElementRef.current) {
@@ -530,13 +849,14 @@ export function App() {
         clearDisplayCanvas();
       }
     },
-    [captureSourceFrame, clearDisplayCanvas, paintDisplayCanvas],
+    [captureClassicalRgba, clearDisplayCanvas, paintDisplayCanvas],
   );
 
   // Initial mount: stay in Uploaded Video default mode without touching camera permissions
   useEffect(() => {
     clearDisplayCanvas();
     return () => {
+      runGenerationRef.current += 1;
       stopWebcam();
       revokeUploadedUrl();
     };
@@ -556,9 +876,18 @@ export function App() {
         paintDisplayCanvas();
       }
     }
-  }, [overlays, settings, appState, sourceId, uploadedFileName, webcamStatus, paintDisplayCanvas]);
+  }, [
+    overlays,
+    settings,
+    appState,
+    sourceId,
+    uploadedFileName,
+    webcamStatus,
+    detectionMethod,
+    paintDisplayCanvas,
+  ]);
 
-  // Main requestAnimationFrame processing loop (throttled to ~30fps)
+  // Main requestAnimationFrame processing loop (~30fps display pacing)
   useEffect(() => {
     let rafId = 0;
     let lastTick = 0;
@@ -567,7 +896,24 @@ export function App() {
       if (appStateRef.current === AppState.Running) {
         if (timestamp - lastTick >= FRAME_INTERVAL_MS - 1) {
           lastTick = timestamp;
-          processSingleFrame(true, false);
+          if (detectionMethodRef.current === 'classical') {
+            processClassicalFrame(true, false);
+          } else {
+            // Keep video smoothly visible on canvas even while async inference runs
+            yoloxTickCounterRef.current += 1;
+            const interval = yoloxConfigRef.current.frameInterval;
+            const shouldInfer = yoloxTickCounterRef.current % interval === 0;
+
+            if (shouldInfer && !inferenceInFlightRef.current) {
+              void runYoloxFrameAsync(true, false);
+            } else {
+              if (shouldInfer && inferenceInFlightRef.current) {
+                perfMonitorRef.current.recordSkippedFrames(1);
+              }
+              renderSourceToFullCanvas(true);
+              paintDisplayCanvas();
+            }
+          }
         }
       }
       rafId = window.requestAnimationFrame(loop);
@@ -575,7 +921,12 @@ export function App() {
 
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, [processSingleFrame]);
+  }, [
+    paintDisplayCanvas,
+    processClassicalFrame,
+    renderSourceToFullCanvas,
+    runYoloxFrameAsync,
+  ]);
 
   // Sync HTML5 <video> play/pause with pipeline state for uploaded/webcam sources
   useEffect(() => {
@@ -592,20 +943,82 @@ export function App() {
     }
   }, [appState, sourceId]);
 
+  const handleSelectDetectionMethod = (nextMethod: DetectionMethod) => {
+    if (nextMethod === detectionMethodRef.current) return;
+    setStreamError(null);
+    runGenerationRef.current += 1;
+
+    if (nextMethod === 'classical') {
+      yoloxDetectorRef.current.cancelLoading();
+    }
+
+    detectionMethodRef.current = nextMethod;
+    setDetectionMethod(nextMethod);
+    resetPipelineState(AppState.Ready, false);
+
+    if (nextMethod === 'yolox' && !yoloxDetectorRef.current.isReady()) {
+      void initializeYoloxModel();
+    }
+  };
+
+  const handleUpdateYoloxConfig = (patch: Partial<YoloxRuntimeConfig>) => {
+    const prevPref = yoloxConfigRef.current.providerPreference;
+    const next = validateYoloxConfig({ ...yoloxConfigRef.current, ...patch });
+    yoloxConfigRef.current = next;
+    setYoloxConfig(next);
+    yoloxDetectorRef.current.updateConfig(next);
+
+    // Only reinitialize session if user explicitly changed Execution Provider preference
+    // while a model is already loaded (reuses cached model bytes without re-downloading).
+    if (
+      patch.providerPreference &&
+      patch.providerPreference !== prevPref &&
+      (modelState.status === 'ready' ||
+        modelState.status === 'running' ||
+        modelState.status === 'error')
+    ) {
+      setAppState(AppState.Paused);
+      appStateRef.current = AppState.Paused;
+      void initializeYoloxModel();
+    }
+  };
+
+  const handleUpdateMinTrackHits = (hits: number) => {
+    const clamped = Math.max(1, Math.min(5, Math.round(hits)));
+    setMinTrackHits(clamped);
+    trackerRef.current.setMinHitsToConfirm(clamped);
+  };
+
+  const handleLoadLocalOnnxFile = async (file: File) => {
+    setStreamError(null);
+    setAppState(AppState.Paused);
+    appStateRef.current = AppState.Paused;
+    try {
+      await yoloxDetectorRef.current.loadLocalModelFile(file);
+    } catch {
+      // Error state surfaced directly in YOLOX Model Status card
+    }
+  };
+
   const handleToggleRun = () => {
     setStreamError(null);
+    if (detectionMethodRef.current === 'yolox' && !yoloxDetectorRef.current.isReady()) {
+      return;
+    }
+
     if (appState === AppState.Running) {
       setAppState(AppState.Paused);
       setVideoInputState((prev) => transitionVideoState(prev, { type: 'PAUSE' }));
     } else {
-      // If an uploaded video reached its end, restart cleanly from 0 with fresh CV state
       if (
         sourceId === 'upload' &&
         videoInputState.phase === 'ended' &&
         videoElementRef.current
       ) {
         videoElementRef.current.currentTime = 0;
-        setVideoInputState((prev) => transitionVideoState(prev, { type: 'RESTART' }));
+        setVideoInputState((prev) =>
+          transitionVideoState(prev, { type: 'RESTART' }),
+        );
         resetPipelineState(AppState.Running, false);
         perfMonitorRef.current.markResumed();
         return;
@@ -619,24 +1032,40 @@ export function App() {
 
   const handleStepFrame = () => {
     if (appState === AppState.Running) return;
+    if (detectionMethodRef.current === 'yolox' && !yoloxDetectorRef.current.isReady()) {
+      return;
+    }
+
     if (sourceId === 'upload' && videoElementRef.current) {
       const video = videoElementRef.current;
       const duration = Number.isFinite(video.duration) ? video.duration : 0;
       if (duration > 0 && video.currentTime >= duration - 0.02) {
         video.currentTime = 0;
-        detectorRef.current.reset();
+        classicalDetectorRef.current.reset();
         motionRef.current.reset();
         setVideoInputState((prev) =>
-          transitionVideoState(prev, { type: 'SEEK_COMPLETE', timeSec: 0, wasPlaying: false }),
+          transitionVideoState(prev, {
+            type: 'SEEK_COMPLETE',
+            timeSec: 0,
+            wasPlaying: false,
+          }),
         );
       } else {
-        video.currentTime = Math.min(duration || video.currentTime + 1 / 30, video.currentTime + 1 / 30);
+        video.currentTime = Math.min(
+          duration || video.currentTime + 1 / 30,
+          video.currentTime + 1 / 30,
+        );
       }
     }
     setAppState(AppState.Paused);
     appStateRef.current = AppState.Paused;
     perfMonitorRef.current.markResumed();
-    processSingleFrame(true, true);
+
+    if (detectionMethodRef.current === 'classical') {
+      processClassicalFrame(true, true);
+    } else {
+      void runYoloxFrameAsync(true, true);
+    }
   };
 
   const handleReset = () => {
@@ -744,8 +1173,13 @@ export function App() {
 
       perfMonitorRef.current.markResumed();
       setWebcamStatus('active');
-      setAppState(AppState.Running);
-      appStateRef.current = AppState.Running;
+
+      const canAutoRun =
+        detectionMethodRef.current === 'classical' ||
+        yoloxDetectorRef.current.isReady();
+      const nextState = canAutoRun ? AppState.Running : AppState.Ready;
+      setAppState(nextState);
+      appStateRef.current = nextState;
     } catch (err) {
       if (requestId !== webcamRequestIdRef.current) {
         return;
@@ -779,8 +1213,8 @@ export function App() {
 
     sourceIdRef.current = 'upload';
     setSourceId('upload');
+    setActiveNav('live');
 
-    // Validate file type, extension, and size before creating an Object URL
     const validation = validateVideoFile(file);
     if (!validation.valid) {
       revokeUploadedUrl();
@@ -822,7 +1256,7 @@ export function App() {
     const preset = getPresetSettings(effectiveMode);
     settingsRef.current = preset;
     setSettings(preset);
-    detectorRef.current.reset();
+    classicalDetectorRef.current.reset();
     motionRef.current.reset();
   };
 
@@ -841,6 +1275,7 @@ export function App() {
       setVehicleCount(0);
       setPositiveDirCount(0);
       setNegativeDirCount(0);
+      setClassCounts(createEmptyClassCounts());
       setEvents([]);
     }
   };
@@ -849,7 +1284,7 @@ export function App() {
     const preset = getPresetSettings(settings.mode);
     settingsRef.current = preset;
     setSettings(preset);
-    detectorRef.current.reset();
+    classicalDetectorRef.current.reset();
     motionRef.current.reset();
   };
 
@@ -860,25 +1295,97 @@ export function App() {
   const handleExportCsv = () => {
     if (events.length === 0) return;
     const header =
-      'id,mode,orientation,direction,frame,centroid_x,centroid_y,life_frames,hits,width_px,height_px,time\n';
+      'id,mode,detector_source,class_name,class_id,confidence,orientation,direction,frame,centroid_x,centroid_y,life_frames,hits,width_px,height_px,time\n';
     const rows = events
       .map(
         (e) =>
-          `${e.id},${e.mode},${e.orientation},${e.direction},${e.frame},${e.centroidX},${e.centroidY},${e.life},${e.hits},${e.width},${e.height},${e.timestamp}`,
+          `${e.id},${e.mode},${e.source},${e.className},${e.classId ?? ''},${e.confidence !== undefined ? e.confidence.toFixed(3) : ''},${e.orientation},${e.direction},${e.frame},${e.centroidX},${e.centroidY},${e.life},${e.hits},${e.width},${e.height},${e.timestamp}`,
       )
       .join('\n');
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `visionflow-detections-${settings.mode.toLowerCase()}.csv`;
+    link.download = `visionflow-detections-${detectionMethod}-${settings.mode.toLowerCase()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
 
-  const handleSelectSection = (section: 'live' | InspectorTab) => {
+  /**
+   * Captures the currently measured session run into Comparison Lab.
+   */
+  const handleRecordComparisonRun = () => {
+    const snap = perfMonitorRef.current.getSnapshot();
+    if (frameCountRef.current <= 0) return;
+
+    const isYolox = detectionMethodRef.current === 'yolox';
+    const curSettings = settingsRef.current;
+    const meta = videoInputState.metadata;
+    const resolution =
+      sourceId === 'upload' && meta && meta.validDimensions
+        ? `${meta.width}×${meta.height}`
+        : `${PROCESS_WIDTH}×${PROCESS_HEIGHT}`;
+
+    const record: ComparisonRunRecord = {
+      id: `${detectionMethodRef.current}-${Date.now()}`,
+      recordedAtIso: new Date().toISOString(),
+      method: detectionMethodRef.current,
+      modelName: isYolox
+        ? `${modelState.modelName} (${modelState.inputWidth}×${modelState.inputHeight})`
+        : 'Adaptive Single-Gaussian',
+      executionProvider: isYolox
+        ? modelState.activeProvider ?? 'unloaded'
+        : 'canvas-cpu',
+      sourceLabel: getSourceDisplayName(sourceId, uploadedFileName),
+      videoResolution: resolution,
+      roiRange: `${Math.round(curSettings.roiStart * 100)}%-${Math.round(curSettings.roiEnd * 100)}%`,
+      lineConfig: `${curSettings.lineOrientation} @ ${Math.round(curSettings.lineRatio * 100)}%`,
+      framesProcessed: frameCountRef.current,
+      processingFps: snap.processingFps,
+      avgFramePipelineMs: snap.avgFramePipelineMs,
+      p95FramePipelineMs: snap.p95FramePipelineMs,
+      avgInferenceMs: isYolox ? snap.yoloxStages?.inferenceMs ?? null : null,
+      modelInitMs: isYolox ? modelState.initDurationMs : 0,
+      estimatedDroppedFrames: snap.estimatedDroppedFrames,
+      totalDetections: totalDetectionsRef.current,
+      totalCounted: counterRef.current.vehicleCount,
+      positiveDirectionCount: counterRef.current.positiveDirectionCount,
+      negativeDirectionCount: counterRef.current.negativeDirectionCount,
+      classCounts: { ...counterRef.current.classCounts },
+      avgRoadOccupancyPct: isYolox ? null : lastOccupancyRef.current,
+    };
+
+    setComparisonRuns((prev) => [record, ...prev].slice(0, 20));
+    setJustRecordedNotice(true);
+    window.setTimeout(() => setJustRecordedNotice(false), 1800);
+  };
+
+  const handleExportComparisonCsv = () => {
+    if (comparisonRuns.length === 0) return;
+    const csv = buildComparisonCsv(comparisonRuns);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'visionflow-comparison-lab.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleStartMethodTestFromLab = (method: DetectionMethod) => {
+    setActiveNav('live');
+    if (method !== detectionMethodRef.current) {
+      handleSelectDetectionMethod(method);
+    } else {
+      handleReset();
+    }
+  };
+
+  const handleSelectSection = (section: TopBarSection) => {
     setActiveNav(section);
     if (section === 'parameters' || section === 'detections') {
       setInspectorTab(section);
@@ -886,11 +1393,14 @@ export function App() {
       if (el && window.innerWidth < 1024) {
         el.scrollIntoView({ behavior: 'smooth' });
       }
-    } else {
+    } else if (section === 'live') {
       const el = document.getElementById('viewport');
       el?.scrollIntoView({ behavior: 'smooth' });
     }
   };
+
+  const yoloxReady =
+    modelState.status === 'ready' || modelState.status === 'running';
 
   const stateName =
     appState === AppState.Running
@@ -899,13 +1409,17 @@ export function App() {
         ? 'paused'
         : 'ready';
 
+  const isComparisonView = activeNav === 'comparison';
+
   return (
     <div
       data-state={stateName}
+      data-detector={detectionMethod}
       className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col"
     >
       <TopBar
         activeSection={activeNav}
+        comparisonRunCount={comparisonRuns.length}
         onSelectSection={handleSelectSection}
         onUploadFile={handleUploadFile}
       />
@@ -913,9 +1427,11 @@ export function App() {
       <main className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-3.5 px-4 py-3.5 sm:px-6">
         {/* Top Metrics Strip */}
         <MetricsBar
+          detectionMethod={detectionMethod}
           vehicleCount={vehicleCount}
           positiveDirectionCount={positiveDirCount}
           negativeDirectionCount={negativeDirCount}
+          classCounts={classCounts}
           lineOrientation={settings.lineOrientation}
           sceneMode={settings.mode}
           modeOverride={modeOverride}
@@ -924,15 +1440,42 @@ export function App() {
           occupancyLevel={occupancyLevel}
           avgMotionIndex={avgMotionIndex}
           motionHistory={motionHistory}
+          perf={perfSnapshot}
+          activeProvider={modelState.activeProvider}
           activeTracks={activeTracks}
           frameIndex={frameIndex}
           appState={appState}
         />
 
-        {/* Primary 2-Column Engineering Workspace */}
-        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]">
+        {/* Comparison Lab Panel */}
+        {isComparisonView && (
+          <ComparisonLabPanel
+            runs={comparisonRuns}
+            activeMethod={detectionMethod}
+            currentSourceLabel={getSourceDisplayName(sourceId, uploadedFileName)}
+            canRecordCurrent={frameIndex > 0}
+            onRecordCurrentRun={handleRecordComparisonRun}
+            onStartMethodTest={handleStartMethodTestFromLab}
+            onExportComparisonCsv={handleExportComparisonCsv}
+            onDeleteRun={(id) =>
+              setComparisonRuns((prev) => prev.filter((r) => r.id !== id))
+            }
+            onClearRuns={() => setComparisonRuns([])}
+          />
+        )}
+
+        {/* Primary 2-Column Engineering Workspace (kept mounted when viewing Comparison Lab so video & canvases persist) */}
+        <div
+          className={`${
+            isComparisonView ? 'hidden' : 'grid'
+          } grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]`}
+        >
           {/* Left Column: Live CV Canvas + Playback & Layer Controls */}
-          <section id="viewport" aria-label="Live computer vision viewport" className="flex flex-col gap-3">
+          <section
+            id="viewport"
+            aria-label="Live computer vision viewport"
+            className="flex flex-col gap-3"
+          >
             <div className="relative overflow-hidden rounded-xl border border-slate-800/90 bg-slate-950">
               <canvas
                 ref={displayCanvasRef}
@@ -962,11 +1505,12 @@ export function App() {
                     pending?.name ?? uploadedFileName ?? 'video',
                     pending?.size ?? 0,
                   );
-                  const nextState = transitionVideoState(videoInputState, {
-                    type: 'METADATA_LOADED',
-                    metadata: meta,
-                  });
-                  setVideoInputState(nextState);
+                  setVideoInputState((prev) =>
+                    transitionVideoState(prev, {
+                      type: 'METADATA_LOADED',
+                      metadata: meta,
+                    }),
+                  );
                   if (!meta.validDimensions) {
                     revokeUploadedUrl();
                     pendingUploadMetaRef.current = null;
@@ -976,23 +1520,32 @@ export function App() {
                 }}
                 onLoadedData={() => {
                   if (sourceIdRef.current === 'upload') {
-                    processSingleFrame(false, true);
+                    if (detectionMethodRef.current === 'classical') {
+                      processClassicalFrame(false, true);
+                    } else {
+                      void runYoloxFrameAsync(false, true);
+                    }
                   }
                 }}
                 onSeeked={(e) => {
                   if (sourceIdRef.current !== 'upload') return;
-                  // Seeking invalidates background model & temporal motion history
-                  detectorRef.current.reset();
+                  const seekTimeSec = e.currentTarget.currentTime;
+                  runGenerationRef.current += 1;
+                  classicalDetectorRef.current.reset();
                   motionRef.current.reset();
                   perfMonitorRef.current.markResumed();
                   setVideoInputState((prev) =>
                     transitionVideoState(prev, {
                       type: 'SEEK_COMPLETE',
-                      timeSec: e.currentTarget.currentTime,
+                      timeSec: seekTimeSec,
                       wasPlaying: appStateRef.current === AppState.Running,
                     }),
                   );
-                  processSingleFrame(false, true);
+                  if (detectionMethodRef.current === 'classical') {
+                    processClassicalFrame(false, true);
+                  } else {
+                    void runYoloxFrameAsync(false, true);
+                  }
                 }}
                 onEnded={() => {
                   if (sourceIdRef.current === 'upload') {
@@ -1040,7 +1593,7 @@ export function App() {
                 onCancelWebcam={() => handleStopWebcam(true)}
               />
 
-              {/* Runtime error banner if an active stream encounters an issue */}
+              {/* Runtime error banner if an active stream or inference encounters an issue */}
               {streamError && (
                 <div
                   role="alert"
@@ -1049,10 +1602,10 @@ export function App() {
                   <span>{streamError}</span>
                   <button
                     type="button"
-                    onClick={() => handleSelectSource('night_highway')}
+                    onClick={() => handleSelectDetectionMethod('classical')}
                     className="whitespace-nowrap shrink-0 rounded-md bg-red-500/20 px-3 py-1 text-xs font-semibold text-red-100 hover:bg-red-500/30"
                   >
-                    Try Night Sample
+                    Switch to Classical CV
                   </button>
                 </div>
               )}
@@ -1060,18 +1613,25 @@ export function App() {
 
             <PipelineControls
               appState={appState}
+              detectionMethod={detectionMethod}
+              yoloxReady={yoloxReady}
+              yoloxStatus={modelState.status}
               sourceId={sourceId}
               uploadedFileName={uploadedFileName}
               videoMetadata={videoInputState.metadata}
               videoEnded={videoInputState.phase === 'ended'}
               webcamStatus={webcamStatus}
               overlays={overlays}
+              canRecordComparison={frameIndex > 0}
+              justRecordedNotice={justRecordedNotice}
               onToggleRun={handleToggleRun}
               onStepFrame={handleStepFrame}
               onReset={handleReset}
               onStopWebcam={() => handleStopWebcam(false)}
+              onSelectDetectionMethod={handleSelectDetectionMethod}
               onSelectSource={handleSelectSource}
               onToggleOverlay={handleToggleOverlay}
+              onRecordComparisonRun={handleRecordComparisonRun}
             />
           </section>
 
@@ -1082,6 +1642,15 @@ export function App() {
               setInspectorTab(tab);
               setActiveNav(tab);
             }}
+            detectionMethod={detectionMethod}
+            modelState={modelState}
+            yoloxConfig={yoloxConfig}
+            minTrackHits={minTrackHits}
+            onUpdateYoloxConfig={handleUpdateYoloxConfig}
+            onUpdateMinTrackHits={handleUpdateMinTrackHits}
+            onRetryYoloxLoad={() => void initializeYoloxModel()}
+            onLoadLocalOnnxFile={(file) => void handleLoadLocalOnnxFile(file)}
+            onSwitchToClassical={() => handleSelectDetectionMethod('classical')}
             settings={settings}
             detectedMode={detectedMode}
             modeOverride={modeOverride}
