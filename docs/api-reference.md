@@ -44,7 +44,15 @@ Executes `SELECT 1` against PostgreSQL.
 ## 3. Analysis Session Endpoints
 
 ### `POST /api/v1/sessions`
-Creates a new analysis session and returns the raw `access_token` **once**.
+Creates an analysis session idempotently using client-generated credentials so lost HTTP responses after a database commit can be retried safely without creating duplicate rows.
+
+**Required Headers (VisionFlow 2.0 Client Protocol)**:
+```http
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+Authorization: Bearer <client-generated-256-bit-url-safe-token>
+Content-Type: application/json
+```
+*(Legacy headerless `POST /api/v1/sessions` requests without either header remain supported for backward compatibility, generating a server-side token without idempotency replay. Supplying `Idempotency-Key` requires a valid `Authorization: Bearer` token of at least 32 URL-safe characters independent of the key.)*
 
 **Request Body**:
 ```json
@@ -57,18 +65,25 @@ Creates a new analysis session and returns the raw `access_token` **once**.
   "execution_provider": "wasm",
   "video_width": 1280,
   "video_height": 720,
-  "settings_json": { "lineOrientation": "horizontal", "lineRatio": 0.6 }
+  "settings_json": { "lineOrientation": "horizontal", "lineRatio": 0.6 },
+  "started_at": "2026-12-15T14:30:00Z"
 }
 ```
 
-**Response (`201 Created`)**:
+**Responses**:
+- **`201 Created`** (first creation) or **`200 OK`** (authorized idempotent replay with identical key, Bearer token, and validated payload):
 ```json
 {
   "session": { "id": "uuid", "detector_method": "yolox", "average_road_occupancy_pct": null, ... },
-  "access_token": "<cryptographically-random-bearer-token>",
+  "access_token": "<client-supplied-bearer-token>",
   "token_type": "bearer"
 }
 ```
+- **`400 Bad Request`**: Malformed `Idempotency-Key` (`INVALID_IDEMPOTENCY_KEY`) or `Authorization` supplied without `Idempotency-Key` (`MISSING_IDEMPOTENCY_KEY`).
+- **`401 Unauthorized`**: Missing/weak Bearer token or token derived from `Idempotency-Key`.
+- **`403 Forbidden`**: `Idempotency-Key` already exists with a different Bearer token (verified in constant time before payload/tombstone checks; leaks no session ID or token hash).
+- **`409 Conflict` (`IDEMPOTENCY_CONFLICT`)**: `Idempotency-Key` and Bearer token match an active session, but the creation payload fingerprint differs.
+- **`410 Gone` (`SESSION_DELETED`)**: `Idempotency-Key` matches a deleted session tombstone; the session will never be recreated.
 
 ### `GET /api/v1/sessions/{session_id}`
 *Auth required (`Bearer`)* — Returns session metadata and summary metrics (`200 OK`). Returns `401` if header is missing/malformed, `403` if token does not own the session, `404` if not found.
@@ -80,7 +95,7 @@ Creates a new analysis session and returns the raw `access_token` **once**.
 *Auth required (`Bearer`)* — Persists final statistics and stamps `ended_at`.
 
 ### `DELETE /api/v1/sessions/{session_id}`
-*Auth required (`Bearer`)* — Deletes the session and cascades deletion to all associated `vehicle_events` and `comparison_runs` (`204 No Content`).
+*Auth required (`Bearer`)* — Atomically transitions any associated `session_creation_keys` record to a `deleted` tombstone (`session_id = NULL`) and deletes the session plus all cascaded `vehicle_events` and `comparison_runs` (`204 No Content`). Delayed retries with the original `Idempotency-Key` are subsequently rejected with `410 Gone`.
 
 ### `GET /api/v1/sessions/{session_id}/summary`
 *Auth required (`Bearer`)* — Returns aggregated totals, directional counts, `class_counts`, `directional_class_counts`, performance metrics, `road_occupancy_supported`, `average_road_occupancy_pct`, and `duration_seconds`.

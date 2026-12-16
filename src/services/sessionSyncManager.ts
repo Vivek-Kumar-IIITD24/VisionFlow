@@ -15,6 +15,10 @@ import {
   type VehicleEventPayload,
 } from './eventService';
 import {
+  generateSessionBearerToken,
+  isValidSessionBearerToken,
+} from './sessionCredentials';
+import {
   SessionApiService,
   type BackendSourceType,
   type SessionCompletePayload,
@@ -163,12 +167,17 @@ export class SessionSyncManager {
   private readonly eventsApi: EventApiService;
   private readonly comparisonsApi: ComparisonApiService;
   private readonly batchIntervalMs: number;
+  private readonly tokenGenerator: () => string;
 
   // In-memory session token store keyed by localSessionId (never persisted to disk)
   private readonly sessionTokens = new Map<string, string>();
   private readonly sessionsById = new Map<string, TrackedSessionRecord>();
   private readonly sessionOrder: string[] = [];
   private readonly sessionCreateInputs = new Map<string, StartSessionInput>();
+  // Frozen creation payloads keyed by localSessionId so retries always match the backend fingerprint
+  private readonly sessionCreatePayloads = new Map<string, SessionCreatePayload>();
+  // Tracks sessions for which a POST /api/v1/sessions attempt was transmitted over the network
+  private readonly sessionCreateAttempted = new Set<string>();
 
   // Coordinated async operation trackers (deduplicated per localSessionId)
   private readonly sessionCreateInFlight = new Map<string, Promise<boolean>>();
@@ -209,12 +218,14 @@ export class SessionSyncManager {
     client?: VisionFlowApiClient;
     batchIntervalMs?: number;
     enableAutoTimer?: boolean;
+    tokenGenerator?: () => string;
   }) {
     this.client = options?.client ?? new VisionFlowApiClient();
     this.sessionsApi = new SessionApiService(this.client);
     this.eventsApi = new EventApiService(this.client);
     this.comparisonsApi = new ComparisonApiService(this.client);
     this.batchIntervalMs = options?.batchIntervalMs ?? 2500;
+    this.tokenGenerator = options?.tokenGenerator ?? generateSessionBearerToken;
 
     if (
       options?.enableAutoTimer !== false &&
@@ -431,6 +442,14 @@ export class SessionSyncManager {
     }
 
     const localId = generateUuidV4();
+    const clientToken = this.tokenGenerator();
+    if (
+      !isValidSessionBearerToken(clientToken) ||
+      clientToken.toLowerCase() === localId.toLowerCase()
+    ) {
+      throw new Error('Generated session access token failed security validation.');
+    }
+
     const record: TrackedSessionRecord = {
       localId,
       backendSessionId: null,
@@ -461,6 +480,8 @@ export class SessionSyncManager {
       lastError: null,
     };
 
+    // Store client-generated Bearer token in JS memory BEFORE any backend request
+    this.sessionTokens.set(localId, clientToken);
     this.sessionsById.set(localId, record);
     this.sessionOrder.unshift(localId);
     this.sessionCreateInputs.set(localId, input);
@@ -501,6 +522,8 @@ export class SessionSyncManager {
         this.sessionsById.delete(evicted);
         this.sessionTokens.delete(evicted);
         this.sessionCreateInputs.delete(evicted);
+        this.sessionCreatePayloads.delete(evicted);
+        this.sessionCreateAttempted.delete(evicted);
         this.permanentCreateFailures.delete(evicted);
       }
     }
@@ -557,7 +580,26 @@ export class SessionSyncManager {
     }
 
     const input = this.sessionCreateInputs.get(localId);
-    if (!input) return false;
+    const clientToken = this.sessionTokens.get(localId);
+    if (!input || !clientToken) return false;
+
+    // Freeze the exact creation payload once so retries always match the backend fingerprint
+    let payload = this.sessionCreatePayloads.get(localId);
+    if (!payload) {
+      payload = {
+        source_type: input.sourceType,
+        source_label: input.sourceLabel,
+        detector_method: input.detectorMethod,
+        model_name: input.modelName,
+        model_version: input.modelVersion,
+        execution_provider: record.executionProvider ?? input.executionProvider,
+        video_width: input.videoWidth,
+        video_height: input.videoHeight,
+        settings_json: input.settingsJson,
+        started_at: record.startedAtIso,
+      };
+      this.sessionCreatePayloads.set(localId, payload);
+    }
 
     if (
       record.lifecycleState === 'LOCAL_CREATED' &&
@@ -568,26 +610,17 @@ export class SessionSyncManager {
       this.emit();
     }
 
+    const frozenPayload = payload;
     const promise = (async (): Promise<boolean> => {
+      this.sessionCreateAttempted.add(localId);
       try {
-        const payload: SessionCreatePayload = {
-          source_type: input.sourceType,
-          source_label: input.sourceLabel,
-          detector_method: input.detectorMethod,
-          model_name: input.modelName,
-          model_version: input.modelVersion,
-          execution_provider: record.executionProvider ?? input.executionProvider,
-          video_width: input.videoWidth,
-          video_height: input.videoHeight,
-          settings_json: input.settingsJson,
-          started_at: record.startedAtIso,
-        };
-        const created = await this.sessionsApi.createSession(
-          payload,
-          options?.keepalive ?? false,
-        );
-        record.backendSessionId = created.session.id;
-        this.sessionTokens.set(localId, created.access_token);
+        const created = await this.sessionsApi.createSession(frozenPayload, {
+          idempotencyKey: localId,
+          token: clientToken,
+          keepalive: options?.keepalive ?? false,
+        });
+        // Preserve original backend ID and never rotate the client-generated token
+        record.backendSessionId = record.backendSessionId ?? created.session.id;
         record.lastError = null;
         this.backendReachable = true;
         this.consecutiveFailures = 0;
@@ -610,12 +643,36 @@ export class SessionSyncManager {
         }
         return true;
       } catch (err) {
+        if (err instanceof ApiClientError && err.status === 410) {
+          // Backend tombstone confirms this session was already permanently deleted
+          this.backendReachable = true;
+          this.consecutiveFailures = 0;
+          this.nextRetryAtMs = 0;
+          if (this.pendingDeletes.has(localId)) {
+            record.lifecycleState = 'DELETED';
+            this.removeLocalSessionRecord(localId);
+            return false;
+          }
+          this.permanentCreateFailures.add(localId);
+          this.pendingCompletions.delete(localId);
+          this.pendingStatsDirty.delete(localId);
+          record.lifecycleState = 'DELETED';
+          record.persistenceStatus = 'error';
+          record.lastError = err.message;
+          this.lastError = err.message;
+          return false;
+        }
+
         const isPermanent = err instanceof ApiClientError && !err.retryable;
         if (isPermanent) {
+          if (err.status === 422 || err.status === 400) {
+            this.sessionCreateAttempted.delete(localId);
+          }
           this.permanentCreateFailures.add(localId);
           record.persistenceStatus = 'error';
           this.pendingCompletions.delete(localId);
           this.pendingStatsDirty.delete(localId);
+          this.lastError = err.message;
         } else {
           this.handleNetworkFailure(err);
           record.persistenceStatus = this.pendingDeletes.has(localId)
@@ -825,7 +882,12 @@ export class SessionSyncManager {
 
     // Zero-frame session handling: never leave an orphaned backend row
     if (!this.hasMeaningfulActivity(record)) {
-      if (record.backendSessionId || this.sessionCreateInFlight.has(localId)) {
+      if (
+        record.backendSessionId ||
+        this.sessionCreateInFlight.has(localId) ||
+        (this.sessionCreateAttempted.has(localId) &&
+          !this.permanentCreateFailures.has(localId))
+      ) {
         await this.deleteSession(localId, { keepalive: options?.keepalive });
         return;
       }
@@ -1033,6 +1095,8 @@ export class SessionSyncManager {
     this.sessionsById.delete(localId);
     this.sessionTokens.delete(localId);
     this.sessionCreateInputs.delete(localId);
+    this.sessionCreatePayloads.delete(localId);
+    this.sessionCreateAttempted.delete(localId);
     const idx = this.sessionOrder.indexOf(localId);
     if (idx >= 0) this.sessionOrder.splice(idx, 1);
     if (this.activeLocalSessionId === localId) {
@@ -1081,9 +1145,14 @@ export class SessionSyncManager {
     this.pendingStatsDirty.delete(localId);
 
     const hasInFlightCreate = this.sessionCreateInFlight.has(localId);
+    const hasUnconfirmedCreateAttempt =
+      this.sessionCreateAttempted.has(localId) &&
+      !this.permanentCreateFailures.has(localId);
     if (
       !this.client.isConfigured ||
-      (!record.backendSessionId && !hasInFlightCreate)
+      (!record.backendSessionId &&
+        !hasInFlightCreate &&
+        !hasUnconfirmedCreateAttempt)
     ) {
       record.lifecycleState = 'DELETED';
       this.removeLocalSessionRecord(localId);
@@ -1139,8 +1208,35 @@ export class SessionSyncManager {
       await inFlightCreate;
     }
 
+    // If a create attempt had a lost response / ambiguous network failure,
+    // reconcile via idempotent replay first so any committed backend row is deleted
+    // and tombstoned rather than left orphaned.
+    if (
+      !record.backendSessionId &&
+      this.sessionCreateAttempted.has(localId) &&
+      !this.permanentCreateFailures.has(localId)
+    ) {
+      await this.ensureBackendSessionCreated(localId, { keepalive });
+      if (!this.sessionsById.has(localId)) {
+        // Already confirmed deleted via 410 Gone tombstone during reconcile
+        return true;
+      }
+    }
+
     if (!record.backendSessionId) {
-      // Backend creation never succeeded — safe to remove locally without server call
+      if (this.permanentCreateFailures.has(localId)) {
+        // Server definitively rejected creation — safe to remove locally
+        record.lifecycleState = 'DELETED';
+        this.removeLocalSessionRecord(localId);
+        return true;
+      }
+      if (this.sessionCreateAttempted.has(localId)) {
+        // Backend still unreachable; keep DELETE_PENDING & token until reconcile succeeds
+        record.lifecycleState = 'DELETE_PENDING';
+        record.persistenceStatus = 'delete_pending';
+        return false;
+      }
+      // Backend creation was never transmitted — safe to remove locally
       record.lifecycleState = 'DELETED';
       this.removeLocalSessionRecord(localId);
       return true;
@@ -1326,7 +1422,10 @@ export class SessionSyncManager {
     // 2. Ensure backend sessions exist for any active/completed sessions with meaningful work
     //    (even when eventQueue and comparisonQueue are empty!)
     for (const inFlight of Array.from(this.sessionCreateInFlight.values())) {
-      await inFlight;
+      const ok = await inFlight;
+      if (!ok && !this.backendReachable) {
+        return;
+      }
     }
     for (const session of this.getSessionsNeedingCreation()) {
       const ok = await this.ensureBackendSessionCreated(session.localId, {
@@ -1550,7 +1649,9 @@ export class SessionSyncManager {
           this.emit();
         } else if (
           record.backendSessionId ||
-          this.sessionCreateInFlight.has(activeId)
+          this.sessionCreateInFlight.has(activeId) ||
+          (this.sessionCreateAttempted.has(activeId) &&
+            !this.permanentCreateFailures.has(activeId))
         ) {
           this.pendingDeletes.add(activeId);
           record.lifecycleState = 'DELETE_PENDING';

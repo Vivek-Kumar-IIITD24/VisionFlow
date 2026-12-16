@@ -66,6 +66,7 @@ export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   token?: string;
+  idempotencyKey?: string;
   timeoutMs?: number;
   keepalive?: boolean;
 }
@@ -117,6 +118,9 @@ export class VisionFlowApiClient {
     }
     if (options.token) {
       headers.Authorization = `Bearer ${options.token}`;
+    }
+    if (options.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey;
     }
 
     const controller = new AbortController();

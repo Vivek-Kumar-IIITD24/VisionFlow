@@ -13,6 +13,10 @@ import {
   buildSessionStatsSnapshot,
   finalizeSessionBeforeDetectorSwitch,
 } from '../core/sessionStatsBuilder';
+import {
+  generateSessionBearerToken,
+  isValidSessionBearerToken,
+} from './sessionCredentials';
 
 function makeJsonResponse(status: number, body: unknown): Response {
   if (status === 204) {
@@ -79,20 +83,28 @@ function makeSampleComparison(id: string): ComparisonRunRecord {
 }
 
 test('SessionSyncManager creates session with Bearer header, batches events, and retries with identical client_event_id', async () => {
-  const calls: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+  const calls: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    idempotencyKey: string | null;
+    body: unknown;
+  }> = [];
   let batchAttempt = 0;
 
   const mockFetch: FetchLike = async (url, init) => {
     const method = init?.method ?? 'GET';
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const auth = headers.Authorization ?? null;
+    const idempotencyKey = headers['Idempotency-Key'] ?? null;
     const body = init?.body ? JSON.parse(String(init.body)) : null;
-    calls.push({ url, method, auth, body });
+    calls.push({ url, method, auth, idempotencyKey, body });
 
     if (url.endsWith('/health/ready')) {
       return makeJsonResponse(200, { status: 'ready', database: 'connected' });
     }
     if (url.endsWith('/api/v1/sessions') && method === 'POST') {
+      const tokenFromHeader = auth?.replace(/^Bearer\s+/i, '') ?? '';
       return makeJsonResponse(201, {
         session: {
           id: '11111111-1111-4111-8111-111111111111',
@@ -100,7 +112,7 @@ test('SessionSyncManager creates session with Bearer header, batches events, and
           source_label: 'highway.mp4',
           detector_method: 'yolox',
         },
-        access_token: 'secret_session_token_abcdefghijklmnopqrstuvwxyz',
+        access_token: tokenFromHeader,
         token_type: 'bearer',
       });
     }
@@ -186,9 +198,17 @@ test('SessionSyncManager creates session with Bearer header, batches events, and
   ).events.map((e) => e.client_event_id);
   assert.deepEqual(firstIds, secondIds);
 
-  // Ensure token was ONLY sent in Authorization header and never in query string
+  // Ensure client-generated token & Idempotency-Key were sent in headers and never in URLs
+  const createCall = calls.find((c) => c.url.endsWith('/api/v1/sessions'));
+  assert.ok(createCall);
+  assert.equal(createCall.idempotencyKey, localId1);
+  assert.ok(createCall.auth);
+  assert.ok(createCall.auth.startsWith('Bearer '));
+  const clientToken = createCall.auth.replace(/^Bearer\s+/i, '');
+  assert.equal(isValidSessionBearerToken(clientToken), true);
+  assert.notEqual(clientToken, localId1);
   for (const call of batchCalls) {
-    assert.equal(call.auth, 'Bearer secret_session_token_abcdefghijklmnopqrstuvwxyz');
+    assert.equal(call.auth, createCall.auth);
     assert.equal(call.url.includes('token'), false);
   }
 
@@ -655,6 +675,7 @@ test('Fix C: safe offline deletion retains DELETE_PENDING state & in-memory toke
   let deleteMode: 'fail_offline' | 'succeed' | 'forbidden' = 'fail_offline';
   let deleteCalls = 0;
   let lastDeleteAuth: string | null = null;
+  const createAuthByIndex = new Map<number, string | null>();
   let sessionCounter = 0;
 
   const mockFetch: FetchLike = async (url, init) => {
@@ -665,11 +686,13 @@ test('Fix C: safe offline deletion retains DELETE_PENDING state & in-memory toke
     }
     if (url.endsWith('/api/v1/sessions') && method === 'POST') {
       sessionCounter += 1;
+      createAuthByIndex.set(sessionCounter, headers.Authorization ?? null);
+      const tokenFromHeader = (headers.Authorization ?? '').replace(/^Bearer\s+/i, '');
       return makeJsonResponse(201, {
         session: {
           id: `ffff0000-0000-4000-8000-00000000000${sessionCounter}`,
         },
-        access_token: `tok_delete_test_${sessionCounter}_123456789012345`,
+        access_token: tokenFromHeader,
         token_type: 'bearer',
       });
     }
@@ -730,10 +753,8 @@ test('Fix C: safe offline deletion retains DELETE_PENDING state & in-memory toke
   await manager.retrySync();
 
   assert.equal(deleteCalls, 2);
-  assert.equal(
-    lastDeleteAuth,
-    'Bearer tok_delete_test_1_123456789012345',
-  );
+  assert.ok(createAuthByIndex.get(1));
+  assert.equal(lastDeleteAuth, createAuthByIndex.get(1));
   assert.equal(
     manager.getSnapshot().sessions.some((s) => s.localId === localId1),
     false,
@@ -939,5 +960,424 @@ test('Fix D: detector switch finalizes outgoing session with its own detector me
   assert.equal(nextRec.executionProvider, 'canvas-cpu');
   assert.equal(createdPayloads[0].detector_method, 'classical');
   assert.equal(createdPayloads[1].detector_method, 'yolox');
+  manager.dispose();
+});
+
+// ============================================================================
+// Phase 3.1.1 Regression Tests — Idempotent Session Creation & Orphan Prevention
+// ============================================================================
+
+test('Test G: frontend retry after lost response reuses identical Idempotency-Key, Bearer token, and frozen payload without token rotation', async () => {
+  interface RecordedCreate {
+    idempotencyKey: string | null;
+    authorization: string | null;
+    rawBody: string;
+  }
+  const createRequests: RecordedCreate[] = [];
+  const patchAuths: Array<string | null> = [];
+  const backendRegistry = new Map<
+    string,
+    { sessionId: string; auth: string; rawBody: string }
+  >();
+  let dropFirstCreateResponse = true;
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = init?.method ?? 'GET';
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const auth = headers.Authorization ?? null;
+    const idemKey = headers['Idempotency-Key'] ?? null;
+
+    if (url.endsWith('/health/ready')) {
+      return makeJsonResponse(200, { status: 'ready', database: 'connected' });
+    }
+    if (url.endsWith('/api/v1/sessions') && method === 'POST') {
+      const rawBody = String(init?.body ?? '');
+      createRequests.push({ idempotencyKey: idemKey, authorization: auth, rawBody });
+      assert.ok(idemKey);
+      assert.ok(auth);
+
+      let existing = backendRegistry.get(idemKey);
+      const isReplay = existing !== undefined;
+      if (!existing) {
+        // Backend commits the session into DB before network drops the response
+        existing = {
+          sessionId: '10101010-1010-4010-8010-101010101010',
+          auth,
+          rawBody,
+        };
+        backendRegistry.set(idemKey, existing);
+      } else {
+        assert.equal(auth, existing.auth);
+        assert.equal(rawBody, existing.rawBody);
+      }
+
+      if (dropFirstCreateResponse) {
+        dropFirstCreateResponse = false;
+        throw new TypeError('Connection reset after server commit');
+      }
+
+      return makeJsonResponse(isReplay ? 200 : 201, {
+        session: { id: existing.sessionId },
+        access_token: auth.replace(/^Bearer\s+/i, ''),
+        token_type: 'bearer',
+      });
+    }
+    if (url.includes('/api/v1/sessions/') && method === 'PATCH') {
+      patchAuths.push(auth);
+      return makeJsonResponse(200, { id: '10101010-1010-4010-8010-101010101010' });
+    }
+    return makeJsonResponse(404, {});
+  };
+
+  const manager = new SessionSyncManager({
+    client: new VisionFlowApiClient({
+      baseUrl: 'http://localhost:8000',
+      fetchImpl: mockFetch,
+    }),
+    enableAutoTimer: false,
+  });
+
+  const localId = manager.ensureActiveSession(makeStartInput('yolox', 'wasm'));
+  assert.equal(manager.hasInMemoryToken(localId), true);
+
+  // First frame triggers POST -> server commits -> response is lost!
+  manager.updateActiveSessionStats(
+    makeStatsSnapshot({
+      executionProvider: 'wasm',
+      totalProcessedFrames: 1,
+      averageRoadOccupancyPct: null,
+    }),
+  );
+  await manager.flushPending({ force: true });
+
+  assert.equal(backendRegistry.size, 1);
+  assert.equal(createRequests.length, 1);
+  assert.equal(
+    manager.getSnapshot().sessions.find((s) => s.localId === localId)?.backendSessionId,
+    null,
+  );
+
+  // Even if local executionProvider changes before retry, frozen creation payload stays identical
+  manager.updateActiveSessionStats(
+    makeStatsSnapshot({
+      executionProvider: 'webgpu',
+      totalProcessedFrames: 5,
+      averageRoadOccupancyPct: null,
+    }),
+  );
+
+  await manager.retrySync();
+
+  assert.equal(createRequests.length, 2);
+  assert.equal(backendRegistry.size, 1);
+  assert.equal(createRequests[0].idempotencyKey, localId);
+  assert.equal(createRequests[1].idempotencyKey, localId);
+  assert.equal(createRequests[0].authorization, createRequests[1].authorization);
+  assert.equal(createRequests[0].rawBody, createRequests[1].rawBody);
+
+  // Subsequent PATCH uses exact same client-generated Bearer token (zero token rotation)
+  assert.ok(patchAuths.length >= 1);
+  assert.equal(patchAuths[0], createRequests[0].authorization);
+
+  const rec = manager.getSnapshot().sessions.find((s) => s.localId === localId);
+  assert.ok(rec);
+  assert.equal(rec.backendSessionId, '10101010-1010-4010-8010-101010101010');
+  assert.equal(rec.lifecycleState, 'BACKEND_ACTIVE');
+  assert.equal(rec.persistenceStatus, 'saved');
+  manager.dispose();
+});
+
+test('Test H: lost creation response after backend commit reconciles on retry and completes cleanly to COMPLETED', async () => {
+  const createDeferredRes = createDeferred<Response>();
+  const committedSessions = new Map<string, { sessionId: string; auth: string }>();
+  let createCalls = 0;
+  let completeCalls = 0;
+  let completedSessionUrl = '';
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = init?.method ?? 'GET';
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const auth = headers.Authorization ?? '';
+    const idemKey = headers['Idempotency-Key'] ?? '';
+
+    if (url.endsWith('/health/ready')) {
+      return makeJsonResponse(200, { status: 'ready', database: 'connected' });
+    }
+    if (url.endsWith('/api/v1/sessions') && method === 'POST') {
+      createCalls += 1;
+      if (createCalls === 1) {
+        // Backend commits S1 while browser awaits response, then response is dropped
+        committedSessions.set(idemKey, {
+          sessionId: '20202020-2020-4020-8020-202020202020',
+          auth,
+        });
+        return createDeferredRes.promise;
+      }
+      // Retry replays exact original S1
+      const existing = committedSessions.get(idemKey);
+      assert.ok(existing);
+      assert.equal(auth, existing.auth);
+      return makeJsonResponse(200, {
+        session: { id: existing.sessionId },
+        access_token: auth.replace(/^Bearer\s+/i, ''),
+        token_type: 'bearer',
+      });
+    }
+    if (url.endsWith('/complete') && method === 'POST') {
+      completeCalls += 1;
+      completedSessionUrl = url;
+      const existing = Array.from(committedSessions.values())[0];
+      assert.equal(auth, existing.auth);
+      return makeJsonResponse(200, { id: existing.sessionId });
+    }
+    return makeJsonResponse(404, {});
+  };
+
+  const manager = new SessionSyncManager({
+    client: new VisionFlowApiClient({
+      baseUrl: 'http://localhost:8000',
+      fetchImpl: mockFetch,
+    }),
+    enableAutoTimer: false,
+  });
+
+  const localId = manager.ensureActiveSession(makeStartInput('classical'));
+  manager.updateActiveSessionStats(makeStatsSnapshot({ totalProcessedFrames: 3 }));
+  assert.equal(createCalls, 1);
+
+  // User finishes session while creation is in flight
+  const completePromise = manager.completeActiveSession(
+    makeStatsSnapshot({ totalProcessedFrames: 15, totalCounted: 2 }),
+  );
+
+  // Simulate lost HTTP response AFTER backend already committed S1
+  createDeferredRes.reject(new TypeError('Lost HTTP response after commit'));
+  await completePromise;
+
+  // Session stays COMPLETING (never falsely COMPLETED) and still holds token
+  let rec = manager.getSnapshot().sessions.find((s) => s.localId === localId);
+  assert.ok(rec);
+  assert.equal(rec.lifecycleState, 'COMPLETING');
+  assert.equal(manager.hasInMemoryToken(localId), true);
+  assert.equal(completeCalls, 0);
+
+  // Reconnect & retry -> idempotent replay recovers S1 -> /complete succeeds
+  await manager.retrySync();
+
+  assert.equal(committedSessions.size, 1);
+  assert.equal(createCalls, 2);
+  assert.equal(completeCalls, 1);
+  assert.ok(completedSessionUrl.endsWith('/api/v1/sessions/20202020-2020-4020-8020-202020202020/complete'));
+
+  rec = manager.getSnapshot().sessions.find((s) => s.localId === localId);
+  assert.ok(rec);
+  assert.equal(rec.backendSessionId, '20202020-2020-4020-8020-202020202020');
+  assert.equal(rec.lifecycleState, 'COMPLETED');
+  assert.equal(rec.persistenceStatus, 'saved');
+  manager.dispose();
+});
+
+test('Test I: zero-frame cancellation after lost create response reconciles original session, deletes it, and blocks stale retries via tombstone', async () => {
+  const dbSessions = new Map<string, { id: string; auth: string }>();
+  const dbKeys = new Map<
+    string,
+    { status: 'active' | 'deleted'; sessionId: string | null; auth: string }
+  >();
+  let failCreateResponseOnce = true;
+  let offlineDuringFirstCancel = true;
+  const capturedCreate: {
+    headers: { idempotencyKey: string; auth: string } | null;
+    body: string;
+  } = { headers: null, body: '' };
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = init?.method ?? 'GET';
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const auth = headers.Authorization ?? '';
+    const idemKey = headers['Idempotency-Key'] ?? '';
+
+    if (url.endsWith('/health/ready')) {
+      return makeJsonResponse(200, { status: 'ready', database: 'connected' });
+    }
+    if (url.endsWith('/api/v1/sessions') && method === 'POST') {
+      const existingKey = dbKeys.get(idemKey);
+      if (existingKey) {
+        if (existingKey.auth !== auth) {
+          return makeJsonResponse(403, { error: { code: 'FORBIDDEN', message: 'Denied' } });
+        }
+        if (existingKey.status === 'deleted') {
+          return makeJsonResponse(410, {
+            error: { code: 'SESSION_DELETED', message: 'Deleted session cannot be recreated.' },
+          });
+        }
+        if (offlineDuringFirstCancel) {
+          offlineDuringFirstCancel = false;
+          throw new TypeError('Still offline during initial cancel attempt');
+        }
+        return makeJsonResponse(200, {
+          session: { id: existingKey.sessionId },
+          access_token: auth.replace(/^Bearer\s+/i, ''),
+          token_type: 'bearer',
+        });
+      }
+
+      // First POST commits to DB, then response is lost!
+      const sid = '30303030-3030-4030-8030-303030303030';
+      dbSessions.set(sid, { id: sid, auth });
+      dbKeys.set(idemKey, { status: 'active', sessionId: sid, auth });
+      capturedCreate.headers = { idempotencyKey: idemKey, auth };
+      capturedCreate.body = String(init?.body ?? '');
+
+      if (failCreateResponseOnce) {
+        failCreateResponseOnce = false;
+        throw new TypeError('Lost HTTP response after backend commit');
+      }
+      return makeJsonResponse(201, {
+        session: { id: sid },
+        access_token: auth.replace(/^Bearer\s+/i, ''),
+        token_type: 'bearer',
+      });
+    }
+    if (url.includes('/api/v1/sessions/') && method === 'DELETE') {
+      const sid = url.split('/').pop() ?? '';
+      const row = dbSessions.get(sid);
+      if (!row) {
+        return makeJsonResponse(404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
+      }
+      assert.equal(auth, row.auth);
+      dbSessions.delete(sid);
+      for (const entry of dbKeys.values()) {
+        if (entry.sessionId === sid) {
+          entry.status = 'deleted';
+          entry.sessionId = null;
+        }
+      }
+      return makeJsonResponse(204, null);
+    }
+    return makeJsonResponse(404, {});
+  };
+
+  const client = new VisionFlowApiClient({
+    baseUrl: 'http://localhost:8000',
+    fetchImpl: mockFetch,
+  });
+  const manager = new SessionSyncManager({ client, enableAutoTimer: false });
+
+  // 1. Eager creation commits on server, then response is lost
+  const localId = manager.ensureActiveSession(makeStartInput('classical'), {
+    eagerCreate: true,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(dbSessions.size, 1);
+  assert.equal(
+    manager.getSnapshot().sessions.find((s) => s.localId === localId)?.backendSessionId,
+    null,
+  );
+
+  // 2. Zero-frame cancellation starts while still offline -> MUST NOT silently drop orphan!
+  await manager.completeActiveSession(
+    makeStatsSnapshot({ totalProcessedFrames: 0 }),
+  );
+  const pendingRec = manager.getSnapshot().sessions.find((s) => s.localId === localId);
+  assert.ok(pendingRec);
+  assert.equal(pendingRec.lifecycleState, 'DELETE_PENDING');
+  assert.equal(manager.hasInMemoryToken(localId), true);
+  assert.equal(dbSessions.size, 1);
+
+  // 3. Connectivity resumes -> retrySync reconciles S1 via replay, then DELETEs S1 & tombstones K
+  await manager.retrySync();
+  assert.equal(dbSessions.size, 0);
+  assert.equal(dbKeys.get(localId)?.status, 'deleted');
+  assert.equal(dbKeys.get(localId)?.sessionId, null);
+  assert.equal(manager.getSnapshot().sessions.length, 0);
+  assert.equal(manager.hasInMemoryToken(localId), false);
+
+  // 4. Stale retry with captured headers/payload is rejected with 410 Gone and cannot resurrect S1
+  assert.ok(capturedCreate.headers);
+  const staleRes = await mockFetch('http://localhost:8000/api/v1/sessions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': capturedCreate.headers.idempotencyKey,
+      Authorization: capturedCreate.headers.auth,
+    },
+    body: capturedCreate.body,
+  });
+  assert.equal(staleRes.status, 410);
+  assert.equal(dbSessions.size, 0);
+  manager.dispose();
+});
+
+test('Test J (Frontend): 256-bit CSPRNG token generator, permanent 409/410 non-retry, and zero Web Storage persistence', async () => {
+  // 1. Verify production CSPRNG produces distinct >= 43-char URL-safe tokens
+  const t1 = generateSessionBearerToken();
+  const t2 = generateSessionBearerToken();
+  assert.equal(t1.length, 43);
+  assert.equal(t2.length, 43);
+  assert.notEqual(t1, t2);
+  assert.equal(isValidSessionBearerToken(t1), true);
+  assert.equal(isValidSessionBearerToken(t2), true);
+
+  // Deterministic DI seam works without altering production randomness
+  const deterministic = generateSessionBearerToken((len) => {
+    const buf = new Uint8Array(len);
+    buf.fill(0xab);
+    return buf;
+  });
+  assert.equal(deterministic.length, 43);
+  assert.equal(isValidSessionBearerToken(deterministic), true);
+  assert.throws(() => generateSessionBearerToken(() => new Uint8Array(16)));
+
+  // 2. Permanent 409 Conflict and 410 Gone are NOT retried indefinitely
+  let conflictCalls = 0;
+  let goneCalls = 0;
+  const mockFetch: FetchLike = async (url, init) => {
+    const body = init?.body ? (JSON.parse(String(init.body)) as { source_label?: string }) : {};
+    if (url.endsWith('/health/ready')) {
+      return makeJsonResponse(200, { status: 'ready', database: 'connected' });
+    }
+    if (url.endsWith('/api/v1/sessions') && init?.method === 'POST') {
+      if (body.source_label === 'conflict.mp4') {
+        conflictCalls += 1;
+        return makeJsonResponse(409, {
+          error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Payload mismatch' },
+        });
+      }
+      goneCalls += 1;
+      return makeJsonResponse(410, {
+        error: { code: 'SESSION_DELETED', message: 'Session deleted' },
+      });
+    }
+    return makeJsonResponse(404, {});
+  };
+
+  const manager = new SessionSyncManager({
+    client: new VisionFlowApiClient({
+      baseUrl: 'http://localhost:8000',
+      fetchImpl: mockFetch,
+    }),
+    enableAutoTimer: false,
+  });
+
+  manager.ensureActiveSession({
+    ...makeStartInput('classical'),
+    sourceLabel: 'conflict.mp4',
+  });
+  manager.updateActiveSessionStats(makeStatsSnapshot({ totalProcessedFrames: 2 }));
+  await manager.flushPending({ force: true });
+  await manager.flushPending({ force: true });
+  assert.equal(conflictCalls, 1);
+
+  await manager.completeActiveSession(makeStatsSnapshot({ totalProcessedFrames: 2 }));
+
+  manager.ensureActiveSession({
+    ...makeStartInput('classical'),
+    sourceLabel: 'gone.mp4',
+  });
+  manager.updateActiveSessionStats(makeStatsSnapshot({ totalProcessedFrames: 2 }));
+  await manager.flushPending({ force: true });
+  await manager.flushPending({ force: true });
+  assert.equal(goneCalls, 1);
+
   manager.dispose();
 });

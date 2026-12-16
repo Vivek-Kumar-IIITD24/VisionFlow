@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Header, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.security import get_authorized_session
+from app.core.exceptions import BadRequestError
+from app.core.security import (
+    get_authorized_session,
+    parse_idempotency_key,
+    validate_client_session_token,
+)
 from app.database.models.analysis_session import AnalysisSession
 from app.database.session import get_db_session
 from app.schemas.session import (
@@ -35,11 +40,32 @@ router = APIRouter(prefix="/sessions", tags=["Sessions"])
 )
 async def create_session(
     payload: SessionCreateRequest,
+    response: Response,
+    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
     db: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> SessionCreateResponse:
-    """Creates a new analysis session and returns its raw Bearer token once."""
-    session, raw_token = await create_analysis_session(db, payload, settings)
+    """Creates a new analysis session idempotently using client-generated credentials."""
+    idempotency_key = parse_idempotency_key(idempotency_key_header)
+    client_token: str | None = None
+
+    if idempotency_key is not None:
+        client_token = validate_client_session_token(authorization, idempotency_key)
+    elif authorization is not None:
+        raise BadRequestError(
+            "Idempotency-Key header is required when supplying a client session token.",
+            code="MISSING_IDEMPOTENCY_KEY",
+        )
+
+    session, raw_token, is_replay = await create_analysis_session(
+        db,
+        payload,
+        settings,
+        idempotency_key=idempotency_key,
+        client_token=client_token,
+    )
+    response.status_code = status.HTTP_200_OK if is_replay else status.HTTP_201_CREATED
     return SessionCreateResponse(
         session=SessionResponse.model_validate(session),
         access_token=raw_token,

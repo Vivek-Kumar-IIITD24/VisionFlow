@@ -53,8 +53,8 @@ async def db_manager_fixture(tmp_path: Path) -> AsyncGenerator[DatabaseManager, 
         async with manager.engine.begin() as conn:
             await conn.execute(
                 text(
-                    "TRUNCATE TABLE comparison_runs, vehicle_events, analysis_sessions "
-                    "RESTART IDENTITY CASCADE"
+                    "TRUNCATE TABLE session_creation_keys, comparison_runs, "
+                    "vehicle_events, analysis_sessions RESTART IDENTITY CASCADE"
                 )
             )
     else:

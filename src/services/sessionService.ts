@@ -95,17 +95,25 @@ export interface SessionSummaryDto {
   duration_seconds: number | null;
 }
 
+export interface CreateSessionRequestOptions {
+  idempotencyKey: string;
+  token: string;
+  keepalive?: boolean;
+}
+
 export class SessionApiService {
   constructor(private readonly client: VisionFlowApiClient) {}
 
   createSession(
     payload: SessionCreatePayload,
-    keepalive = false,
+    options: CreateSessionRequestOptions,
   ): Promise<SessionCreateResponseDto> {
     return this.client.request<SessionCreateResponseDto>('/api/v1/sessions', {
       method: 'POST',
       body: payload,
-      keepalive,
+      idempotencyKey: options.idempotencyKey,
+      token: options.token,
+      keepalive: options.keepalive ?? false,
     });
   }
 

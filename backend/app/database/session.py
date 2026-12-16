@@ -34,7 +34,7 @@ class DatabaseManager:
                 "future": True,
             }
             if url.startswith("sqlite+aiosqlite"):
-                kwargs["connect_args"] = {"check_same_thread": False}
+                kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
                 if ":memory:" in url:
                     kwargs["poolclass"] = StaticPool
             else:
@@ -45,11 +45,15 @@ class DatabaseManager:
             self._engine = create_async_engine(url, **kwargs)
 
             if url.startswith("sqlite+aiosqlite"):
+                is_memory = ":memory:" in url
 
                 @event.listens_for(self._engine.sync_engine, "connect")
                 def _enable_sqlite_fks(dbapi_connection: Any, _connection_record: Any) -> None:
                     cursor = dbapi_connection.cursor()
                     cursor.execute("PRAGMA foreign_keys=ON")
+                    if not is_memory:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        cursor.execute("PRAGMA busy_timeout=15000")
                     cursor.close()
 
         return self._engine

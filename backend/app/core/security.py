@@ -13,11 +13,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ForbiddenError, NotFoundError, UnauthorizedError
+from app.core.exceptions import (
+    BadRequestError,
+    ForbiddenError,
+    NotFoundError,
+    UnauthorizedError,
+)
 from app.database.models.analysis_session import AnalysisSession
 from app.database.session import get_db_session
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_URL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
 
 
 def generate_session_token() -> str:
@@ -47,6 +53,25 @@ def sanitize_display_label(value: str, max_length: int = 255) -> str:
     return cleaned[:max_length] if cleaned else "Untitled Source"
 
 
+def parse_idempotency_key(raw_header: str | None) -> uuid.UUID | None:
+    """Validates and parses the Idempotency-Key HTTP header as a UUID."""
+    if raw_header is None:
+        return None
+    cleaned = raw_header.strip()
+    if not cleaned:
+        raise BadRequestError(
+            "Idempotency-Key header must be a valid UUID.",
+            code="INVALID_IDEMPOTENCY_KEY",
+        )
+    try:
+        return uuid.UUID(cleaned)
+    except ValueError as exc:
+        raise BadRequestError(
+            "Idempotency-Key header must be a valid UUID.",
+            code="INVALID_IDEMPOTENCY_KEY",
+        ) from exc
+
+
 def extract_bearer_token(authorization: str | None) -> str:
     """Extracts the Bearer token from the Authorization header or raises 401."""
     if not authorization:
@@ -57,6 +82,24 @@ def extract_bearer_token(authorization: str | None) -> str:
     token = parts[1].strip()
     if len(token) < 16 or len(token) > 256:
         raise UnauthorizedError("Invalid session access token format.")
+    return token
+
+
+def validate_client_session_token(
+    authorization: str | None,
+    idempotency_key: uuid.UUID,
+) -> str:
+    """Validates a client-generated session creation Bearer token (>= 256-bit URL-safe)."""
+    token = extract_bearer_token(authorization)
+    if not _URL_SAFE_TOKEN_RE.match(token):
+        raise UnauthorizedError(
+            "Client session access token must be at least 32 URL-safe characters."
+        )
+    normalized_key = str(idempotency_key).lower()
+    if token.lower() == normalized_key or token.lower() == idempotency_key.hex.lower():
+        raise UnauthorizedError(
+            "Client session access token must be independent of the Idempotency-Key."
+        )
     return token
 
 

@@ -10,6 +10,17 @@ VisionFlow uses **PostgreSQL 16** in development (Docker Compose) and production
 erDiagram
     analysis_sessions ||--o{ vehicle_events : "has many (ON DELETE CASCADE)"
     analysis_sessions ||--o{ comparison_runs : "has many (ON DELETE CASCADE)"
+    analysis_sessions |o--o| session_creation_keys : "optional idempotency key (ON DELETE SET NULL)"
+
+    session_creation_keys {
+        uuid idempotency_key PK "Client localSessionId UUID"
+        varchar_64 request_fingerprint "Canonical SHA-256 of validated create payload"
+        varchar_64 token_hash "Salted/peppered hash (never raw token)"
+        uuid session_id FK "UNIQUE, nullable (NULL when status='deleted')"
+        varchar_16 status "active | deleted (tombstone)"
+        timestamptz created_at
+        timestamptz updated_at
+    }
 
     analysis_sessions {
         uuid id PK
@@ -92,17 +103,22 @@ erDiagram
 
 ## 2. Integrity Constraints & Indexes
 
-- **Idempotency**:
+- **Idempotency & Deletion Tombstones**:
+  - `pk_session_creation_keys` on `session_creation_keys.idempotency_key` enforces database-level uniqueness across concurrent `POST /api/v1/sessions` requests (added in Alembic revision `20261215_0002`, keeping pre-existing Phase 3 `analysis_sessions` rows valid without fabricated keys).
+  - `uq_session_creation_keys_session_id` enforces 1-to-1 active session mapping while permitting multiple `NULL` tombstones.
+  - `ck_session_creation_keys_valid_idempotency_session_state` guarantees `(status = 'active' AND session_id IS NOT NULL) OR (status = 'deleted' AND session_id IS NULL)`.
+  - `session_creation_keys.session_id` references `analysis_sessions.id` with `ON DELETE SET NULL` (never `CASCADE`) so deletion tombstones survive session removal indefinitely for the lifetime of the logical key.
   - `uq_vehicle_events_session_client_event` on `(session_id, client_event_id)` prevents duplicate crossing events when browser network retries occur.
   - `uq_comparison_runs_session_client_run` on `(session_id, client_run_id)` prevents duplicate Comparison Lab records on retry.
 - **Cascading Ownership Cleanup**:
   - `vehicle_events.session_id` and `comparison_runs.session_id` enforce `ON DELETE CASCADE` referencing `analysis_sessions.id`.
 - **Check Constraints**:
   - Non-negative frame/detection/vehicle/drop counts and bounding-box dimensions.
-  - Valid enum values for `source_type`, `detector_method`, `source`, `direction`, `orientation`, and `crossing_polarity`.
+  - Valid enum values for `source_type`, `detector_method`, `source`, `direction`, `orientation`, `crossing_polarity`, and `session_creation_keys.status`.
   - Bounded ranges for `confidence` (`0.0 <= confidence <= 1.0`) and `average_road_occupancy_pct` (`0 <= value <= 100`).
 - **Query Indexes**:
   - `ix_analysis_sessions_session_token_hash`, `ix_analysis_sessions_created_at`, `ix_analysis_sessions_detector_method`
+  - `ix_session_creation_keys_status_created_at`
   - `ix_vehicle_events_session_id`, `ix_vehicle_events_session_timestamp`, `ix_vehicle_events_session_class`, `ix_vehicle_events_session_direction`
   - `ix_comparison_runs_session_id`, `ix_comparison_runs_session_recorded_at`
 

@@ -8,7 +8,12 @@ from logging.config import fileConfig
 from alembic import context
 from app.core.config import get_settings, normalize_sync_database_url
 from app.database.base import Base
-from app.database.models import AnalysisSession, ComparisonRun, VehicleEvent  # noqa: F401
+from app.database.models import (  # noqa: F401
+    AnalysisSession,
+    ComparisonRun,
+    SessionCreationKey,
+    VehicleEvent,
+)
 from sqlalchemy import engine_from_config, pool
 
 config = context.config

@@ -40,6 +40,29 @@ class NotFoundError(AppError):
         super().__init__(message=message, status_code=status.HTTP_404_NOT_FOUND, code="NOT_FOUND")
 
 
+class BadRequestError(AppError):
+    def __init__(self, message: str = "Invalid request.", code: str = "BAD_REQUEST") -> None:
+        super().__init__(message=message, status_code=status.HTTP_400_BAD_REQUEST, code=code)
+
+
+class ConflictError(AppError):
+    def __init__(
+        self,
+        message: str = "Request conflicts with an existing resource.",
+        code: str = "CONFLICT",
+    ) -> None:
+        super().__init__(message=message, status_code=status.HTTP_409_CONFLICT, code=code)
+
+
+class GoneError(AppError):
+    def __init__(
+        self,
+        message: str = "Requested resource has been permanently deleted.",
+        code: str = "GONE",
+    ) -> None:
+        super().__init__(message=message, status_code=status.HTTP_410_GONE, code=code)
+
+
 class PayloadTooLargeError(AppError):
     def __init__(
         self, message: str = "Request payload exceeds the maximum permitted size."
