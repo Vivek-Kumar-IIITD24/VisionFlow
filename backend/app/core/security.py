@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-import secrets
 import uuid
 
 from fastapi import Depends, Header
@@ -24,11 +23,6 @@ from app.database.session import get_db_session
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _URL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
-
-
-def generate_session_token() -> str:
-    """Generates a 256-bit cryptographically random URL-safe session access token."""
-    return secrets.token_urlsafe(32)
 
 
 def hash_session_token(raw_token: str, pepper: str = "") -> str:
@@ -53,10 +47,13 @@ def sanitize_display_label(value: str, max_length: int = 255) -> str:
     return cleaned[:max_length] if cleaned else "Untitled Source"
 
 
-def parse_idempotency_key(raw_header: str | None) -> uuid.UUID | None:
-    """Validates and parses the Idempotency-Key HTTP header as a UUID."""
+def parse_idempotency_key(raw_header: str | None) -> uuid.UUID:
+    """Validates and parses the mandatory Idempotency-Key HTTP header as a UUID."""
     if raw_header is None:
-        return None
+        raise BadRequestError(
+            "Idempotency-Key header is required for session creation.",
+            code="MISSING_IDEMPOTENCY_KEY",
+        )
     cleaned = raw_header.strip()
     if not cleaned:
         raise BadRequestError(

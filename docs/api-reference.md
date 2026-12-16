@@ -46,13 +46,13 @@ Executes `SELECT 1` against PostgreSQL.
 ### `POST /api/v1/sessions`
 Creates an analysis session idempotently using client-generated credentials so lost HTTP responses after a database commit can be retried safely without creating duplicate rows.
 
-**Required Headers (VisionFlow 2.0 Client Protocol)**:
+**Mandatory Headers (`POST /api/v1/sessions`)**:
 ```http
 Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 Authorization: Bearer <client-generated-256-bit-url-safe-token>
 Content-Type: application/json
 ```
-*(Legacy headerless `POST /api/v1/sessions` requests without either header remain supported for backward compatibility, generating a server-side token without idempotency replay. Supplying `Idempotency-Key` requires a valid `Authorization: Bearer` token of at least 32 URL-safe characters independent of the key.)*
+*(Every new session creation request **must** supply both a valid UUID `Idempotency-Key` and an independent URL-safe `Authorization: Bearer` token with at least 256 bits / 32 URL-safe characters of cryptographic entropy. Headerless creation requests without `Idempotency-Key` are rejected with HTTP `400 MISSING_IDEMPOTENCY_KEY`; requests missing `Authorization` are rejected with HTTP `401 UNAUTHORIZED`.)*
 
 **Request Body**:
 ```json
@@ -79,8 +79,8 @@ Content-Type: application/json
   "token_type": "bearer"
 }
 ```
-- **`400 Bad Request`**: Malformed `Idempotency-Key` (`INVALID_IDEMPOTENCY_KEY`) or `Authorization` supplied without `Idempotency-Key` (`MISSING_IDEMPOTENCY_KEY`).
-- **`401 Unauthorized`**: Missing/weak Bearer token or token derived from `Idempotency-Key`.
+- **`400 Bad Request`**: Missing `Idempotency-Key` (`MISSING_IDEMPOTENCY_KEY`) or malformed UUID `Idempotency-Key` (`INVALID_IDEMPOTENCY_KEY`).
+- **`401 Unauthorized`**: Missing/malformed `Authorization: Bearer` header, token shorter than 32 URL-safe chars, or token derived from `Idempotency-Key`.
 - **`403 Forbidden`**: `Idempotency-Key` already exists with a different Bearer token (verified in constant time before payload/tombstone checks; leaks no session ID or token hash).
 - **`409 Conflict` (`IDEMPOTENCY_CONFLICT`)**: `Idempotency-Key` and Bearer token match an active session, but the creation payload fingerprint differs.
 - **`410 Gone` (`SESSION_DELETED`)**: `Idempotency-Key` matches a deleted session tombstone; the session will never be recreated.

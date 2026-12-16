@@ -25,6 +25,7 @@ from app.services.session_service import create_analysis_session
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import Message, Receive, Scope, Send
 
 
 def _make_create_payload(
@@ -55,43 +56,150 @@ def _make_headers(idempotency_key: str, raw_token: str) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_a_lost_response_after_commit_replay_returns_original_session(
-    api_client: AsyncClient,
+async def test_a_real_http_response_loss_after_commit_replays_original_session(
     db_manager_fixture: DatabaseManager,
+    test_settings: Settings,
 ) -> None:
-    """Test A: backend commits session, HTTP response is lost, retry replays original session."""
+    """Test A (Genuine Transport Loss): FastAPI commits DB, ASGI wrapper drops HTTP response."""
+    app = create_app(settings_override=test_settings)
+
+    async def _override_db() -> object:
+        async with db_manager_fixture.session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+
+    dropped_once = False
+    intercepted_status: int | None = None
+    intercepted_body = bytearray()
+    response_completed_before_drop = False
+
+    async def response_dropping_asgi_wrapper(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal dropped_once, intercepted_status, response_completed_before_drop
+        is_first_create = (
+            not dropped_once
+            and scope["type"] == "http"
+            and scope.get("method") == "POST"
+            and scope.get("path") == "/api/v1/sessions"
+        )
+        if not is_first_create:
+            await app(scope, receive, send)
+            return
+
+        async def intercept_send(message: Message) -> None:
+            nonlocal intercepted_status, response_completed_before_drop
+            if message["type"] == "http.response.start":
+                intercepted_status = int(message["status"])
+            elif message["type"] == "http.response.body":
+                intercepted_body.extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    response_completed_before_drop = True
+
+        await app(scope, receive, intercept_send)
+        assert intercepted_status == 201
+        assert response_completed_before_drop is True
+        dropped_once = True
+        raise ConnectionResetError(
+            "Simulated network drop after backend DB commit before response delivery"
+        )
+
     key_str = str(uuid.uuid4())
     raw_token = secrets.token_urlsafe(32)
     payload = _make_create_payload()
     headers = _make_headers(key_str, raw_token)
 
-    # 1. First POST reaches backend and commits transaction; discard response to simulate lost HTTP
+    transport = ASGITransport(app=response_dropping_asgi_wrapper)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. First POST commits via real FastAPI + DB, then loses response at transport layer
+        with pytest.raises(ConnectionResetError):
+            await client.post("/api/v1/sessions", json=payload, headers=headers)
+
+        assert dropped_once is True
+
+        # 2. Verify in a separate DB session that commit persisted before transport loss
+        async with db_manager_fixture.session_factory() as post_loss_db:
+            session_count_after_loss = (
+                await post_loss_db.execute(select(func.count()).select_from(AnalysisSession))
+            ).scalar_one()
+            key_count_after_loss = (
+                await post_loss_db.execute(select(func.count()).select_from(SessionCreationKey))
+            ).scalar_one()
+            assert session_count_after_loss == 1
+            assert key_count_after_loss == 1
+
+            committed_key = (
+                await post_loss_db.execute(
+                    select(SessionCreationKey).where(
+                        SessionCreationKey.idempotency_key == uuid.UUID(key_str)
+                    )
+                )
+            ).scalar_one()
+            assert committed_key.session_id is not None
+            assert committed_key.status == "active"
+            committed_session_id = committed_key.session_id
+
+            committed_session = (
+                await post_loss_db.execute(
+                    select(AnalysisSession).where(AnalysisSession.id == committed_session_id)
+                )
+            ).scalar_one()
+            assert committed_session.id == committed_session_id
+
+        # 3. Retry with exact same Idempotency-Key, raw Bearer token, and payload -> 200 OK
+        retry_res = await client.post("/api/v1/sessions", json=payload, headers=headers)
+        assert retry_res.status_code == 200
+        retry_body = retry_res.json()
+        assert retry_body["session"]["id"] == str(committed_session_id)
+        assert retry_body["access_token"] == raw_token
+        assert retry_body["token_type"] == "bearer"
+
+        # 4. Original Bearer token works for authenticated GET
+        get_res = await client.get(
+            f"/api/v1/sessions/{committed_session_id}",
+            headers={"Authorization": f"Bearer {raw_token}"},
+        )
+        assert get_res.status_code == 200
+        assert get_res.json()["id"] == str(committed_session_id)
+
+        # 5. Final DB state in another separate session: still 1 session and 1 active key
+        async with db_manager_fixture.session_factory() as verify_db:
+            final_session_count = (
+                await verify_db.execute(select(func.count()).select_from(AnalysisSession))
+            ).scalar_one()
+            final_key_row = (
+                await verify_db.execute(
+                    select(SessionCreationKey).where(
+                        SessionCreationKey.idempotency_key == uuid.UUID(key_str)
+                    )
+                )
+            ).scalar_one()
+            assert final_session_count == 1
+            assert final_key_row.status == "active"
+            assert final_key_row.session_id == committed_session_id
+
+
+@pytest.mark.asyncio
+async def test_a_idempotent_replay_returns_original_session_and_preserves_token(
+    api_client: AsyncClient,
+    db_manager_fixture: DatabaseManager,
+) -> None:
+    """Complementary Test A check: sequential POST replay returns original session & 200 OK."""
+    key_str = str(uuid.uuid4())
+    raw_token = secrets.token_urlsafe(32)
+    payload = _make_create_payload()
+    headers = _make_headers(key_str, raw_token)
+
     first_res = await api_client.post("/api/v1/sessions", json=payload, headers=headers)
     assert first_res.status_code == 201
-    del first_res  # Client never received the HTTP response
+    first_session_id = first_res.json()["session"]["id"]
 
-    # Verify directly in DB that the session and idempotency key were committed
-    async with db_manager_fixture.session_factory() as check_db:
-        committed_key = (
-            await check_db.execute(
-                select(SessionCreationKey).where(
-                    SessionCreationKey.idempotency_key == uuid.UUID(key_str)
-                )
-            )
-        ).scalar_one()
-        committed_session_id = committed_key.session_id
-        assert committed_session_id is not None
-        assert committed_key.status == "active"
-
-    # 2. Client retries with the exact same Idempotency-Key, Bearer token, and payload
     retry_res = await api_client.post("/api/v1/sessions", json=payload, headers=headers)
     assert retry_res.status_code == 200
     retry_body = retry_res.json()
-    assert retry_body["session"]["id"] == str(committed_session_id)
+    assert retry_body["session"]["id"] == first_session_id
     assert retry_body["access_token"] == raw_token
     assert retry_body["token_type"] == "bearer"
 
-    # 3. Verify DB contains exactly ONE AnalysisSession and ONE active SessionCreationKey
     async with db_manager_fixture.session_factory() as verify_db:
         session_count = (
             await verify_db.execute(select(func.count()).select_from(AnalysisSession))
@@ -102,13 +210,12 @@ async def test_a_lost_response_after_commit_replay_returns_original_session(
         assert session_count == 1
         assert key_count == 1
 
-    # 4. Original client Bearer token works for authenticated session access
     get_res = await api_client.get(
-        f"/api/v1/sessions/{committed_session_id}",
+        f"/api/v1/sessions/{first_session_id}",
         headers={"Authorization": f"Bearer {raw_token}"},
     )
     assert get_res.status_code == 200
-    assert get_res.json()["id"] == str(committed_session_id)
+    assert get_res.json()["id"] == first_session_id
 
 
 @pytest.mark.asyncio
@@ -494,7 +601,12 @@ async def test_j_token_security_validation_no_raw_storage_no_logs(
     valid_key = str(uuid.uuid4())
     valid_token = secrets.token_urlsafe(32)
 
-    # 1. Invalid UUID in Idempotency-Key -> 400
+    # 0. Legacy headerless POST (neither Idempotency-Key nor Authorization) -> 400
+    headerless = await api_client.post("/api/v1/sessions", json=payload)
+    assert headerless.status_code == 400
+    assert headerless.json()["error"]["code"] == "MISSING_IDEMPOTENCY_KEY"
+
+    # 1. Invalid or blank UUID in Idempotency-Key -> 400
     bad_key = await api_client.post(
         "/api/v1/sessions",
         json=payload,
@@ -502,6 +614,14 @@ async def test_j_token_security_validation_no_raw_storage_no_logs(
     )
     assert bad_key.status_code == 400
     assert bad_key.json()["error"]["code"] == "INVALID_IDEMPOTENCY_KEY"
+
+    blank_key = await api_client.post(
+        "/api/v1/sessions",
+        json=payload,
+        headers=_make_headers("   ", valid_token),
+    )
+    assert blank_key.status_code == 400
+    assert blank_key.json()["error"]["code"] == "INVALID_IDEMPOTENCY_KEY"
 
     # 2. Idempotency-Key without Authorization header -> 401
     missing_auth = await api_client.post(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -39,10 +41,13 @@ def _comparison_payload(
 
 @pytest.mark.asyncio
 async def test_comparison_run_crud_idempotency_and_semantics(api_client: AsyncClient) -> None:
+    token1 = secrets.token_urlsafe(32)
     s1 = await api_client.post(
         "/api/v1/sessions",
+        headers={"Idempotency-Key": str(uuid.uuid4()), "Authorization": f"Bearer {token1}"},
         json={"source_type": "upload", "source_label": "a.mp4", "detector_method": "yolox"},
     )
+    assert s1.status_code == 201
     sid1 = s1.json()["session"]["id"]
     h1 = {"Authorization": f"Bearer {s1.json()['access_token']}"}
 
@@ -91,12 +96,22 @@ async def test_comparison_run_blocks_cross_session_access_and_invalid_data(
 ) -> None:
     s1 = await api_client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+        },
         json={"source_type": "upload", "source_label": "s1.mp4", "detector_method": "yolox"},
     )
     s2 = await api_client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+        },
         json={"source_type": "upload", "source_label": "s2.mp4", "detector_method": "yolox"},
     )
+    assert s1.status_code == 201
+    assert s2.status_code == 201
     sid1, h1 = s1.json()["session"]["id"], {"Authorization": f"Bearer {s1.json()['access_token']}"}
     h2 = {"Authorization": f"Bearer {s2.json()['access_token']}"}
 

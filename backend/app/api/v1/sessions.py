@@ -6,7 +6,6 @@ from fastapi import APIRouter, Depends, Header, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import BadRequestError
 from app.core.security import (
     get_authorized_session,
     parse_idempotency_key,
@@ -48,15 +47,7 @@ async def create_session(
 ) -> SessionCreateResponse:
     """Creates a new analysis session idempotently using client-generated credentials."""
     idempotency_key = parse_idempotency_key(idempotency_key_header)
-    client_token: str | None = None
-
-    if idempotency_key is not None:
-        client_token = validate_client_session_token(authorization, idempotency_key)
-    elif authorization is not None:
-        raise BadRequestError(
-            "Idempotency-Key header is required when supplying a client session token.",
-            code="MISSING_IDEMPOTENCY_KEY",
-        )
+    client_token = validate_client_session_token(authorization, idempotency_key)
 
     session, raw_token, is_replay = await create_analysis_session(
         db,

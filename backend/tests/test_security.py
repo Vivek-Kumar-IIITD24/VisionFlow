@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import uuid
 
 import pytest
@@ -34,12 +35,22 @@ async def test_missing_or_malformed_auth_returns_401(api_client: AsyncClient) ->
 async def test_cross_session_isolation_blocks_read_write_delete(api_client: AsyncClient) -> None:
     s1 = await api_client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+        },
         json={"source_type": "upload", "source_label": "user1.mp4", "detector_method": "classical"},
     )
     s2 = await api_client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+        },
         json={"source_type": "upload", "source_label": "user2.mp4", "detector_method": "classical"},
     )
+    assert s1.status_code == 201
+    assert s2.status_code == 201
     sid1 = s1.json()["session"]["id"]
     token2 = s2.json()["access_token"]
     wrong_headers = {"Authorization": f"Bearer {token2}"}
@@ -80,8 +91,13 @@ async def test_authorization_token_is_never_logged(
     caplog.set_level(logging.INFO)
     res = await api_client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+        },
         json={"source_type": "upload", "source_label": "log_check.mp4", "detector_method": "yolox"},
     )
+    assert res.status_code == 201
     sid = res.json()["session"]["id"]
     token = res.json()["access_token"]
 
@@ -308,7 +324,11 @@ async def test_fastapi_chunked_stream_without_content_length_rejected_with_413(
         res_over = await client.post(
             "/api/v1/sessions",
             content=oversized_stream(),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+            },
         )
         assert res_over.status_code == 413
         assert res_over.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
@@ -317,6 +337,10 @@ async def test_fastapi_chunked_stream_without_content_length_rejected_with_413(
         res_ok = await client.post(
             "/api/v1/sessions",
             content=valid_stream(),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+            },
         )
         assert res_ok.status_code == 201

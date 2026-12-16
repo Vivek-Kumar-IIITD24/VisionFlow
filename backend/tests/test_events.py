@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from datetime import UTC, datetime
 
@@ -42,8 +43,13 @@ def _make_event(
 
 
 async def _create_session(client: AsyncClient) -> tuple[str, dict[str, str]]:
+    token = secrets.token_urlsafe(32)
     res = await client.post(
         "/api/v1/sessions",
+        headers={
+            "Idempotency-Key": str(uuid.uuid4()),
+            "Authorization": f"Bearer {token}",
+        },
         json={
             "source_type": "upload",
             "source_label": "events_test.mp4",

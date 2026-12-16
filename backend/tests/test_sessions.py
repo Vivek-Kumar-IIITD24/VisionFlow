@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from datetime import UTC, datetime
 
 import pytest
+from app.core.config import Settings
+from app.core.security import hash_session_token
 from app.database.models.analysis_session import AnalysisSession
 from app.database.models.comparison_run import ComparisonRun
 from app.database.models.vehicle_event import VehicleEvent
@@ -14,13 +17,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def _make_create_headers() -> tuple[str, str, dict[str, str]]:
+    key = str(uuid.uuid4())
+    token = secrets.token_urlsafe(32)
+    return key, token, {"Idempotency-Key": key, "Authorization": f"Bearer {token}"}
+
+
 @pytest.mark.asyncio
 async def test_create_session_stores_only_token_hash_and_returns_token_once(
     api_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
+    _key, client_token, headers = _make_create_headers()
     res = await api_client.post(
         "/api/v1/sessions",
+        headers=headers,
         json={
             "source_type": "upload",
             "source_label": "highway_clip.mp4",
@@ -38,6 +49,7 @@ async def test_create_session_stores_only_token_hash_and_returns_token_once(
     session_id = payload["session"]["id"]
 
     assert payload["token_type"] == "bearer"
+    assert raw_token == client_token
     assert len(raw_token) >= 32
     assert "session_token_hash" not in payload["session"]
 
@@ -64,8 +76,10 @@ async def test_create_session_stores_only_token_hash_and_returns_token_once(
 async def test_patch_complete_and_summary_respect_yolox_null_occupancy(
     api_client: AsyncClient,
 ) -> None:
+    _key, token, create_headers = _make_create_headers()
     create_res = await api_client.post(
         "/api/v1/sessions",
+        headers=create_headers,
         json={
             "source_type": "upload",
             "source_label": "city_traffic.webm",
@@ -79,7 +93,7 @@ async def test_patch_complete_and_summary_respect_yolox_null_occupancy(
     )
     assert create_res.status_code == 201
     session_id = create_res.json()["session"]["id"]
-    token = create_res.json()["access_token"]
+    assert create_res.json()["access_token"] == token
     headers = {"Authorization": f"Bearer {token}"}
 
     # Even if a client sends average_road_occupancy_pct for YOLOX, backend enforces null
@@ -175,16 +189,18 @@ async def test_delete_session_cascades_events_and_comparison_runs(
     api_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
+    _key, token, create_headers = _make_create_headers()
     create_res = await api_client.post(
         "/api/v1/sessions",
+        headers=create_headers,
         json={
             "source_type": "synthetic_sample",
             "source_label": "Night Highway (Sample)",
             "detector_method": "classical",
         },
     )
+    assert create_res.status_code == 201
     session_id = create_res.json()["session"]["id"]
-    token = create_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     now_iso = datetime.now(UTC).isoformat()
@@ -255,3 +271,51 @@ async def test_delete_session_cascades_events_and_comparison_runs(
     )
     assert len(events_left) == 0
     assert len(runs_left) == 0
+
+
+@pytest.mark.asyncio
+async def test_historical_session_without_idempotency_key_remains_operable(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+) -> None:
+    """F1/F2: Pre-existing historical sessions without SessionCreationKey still work cleanly."""
+    historical_id = uuid.uuid4()
+    historical_token = secrets.token_urlsafe(32)
+    token_hash = hash_session_token(historical_token, pepper=test_settings.session_token_pepper)
+
+    db_session.add(
+        AnalysisSession(
+            id=historical_id,
+            session_token_hash=token_hash,
+            source_type="upload",
+            source_label="legacy_phase3_record.mp4",
+            detector_method="classical",
+        )
+    )
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {historical_token}"}
+    get_res = await api_client.get(f"/api/v1/sessions/{historical_id}", headers=headers)
+    assert get_res.status_code == 200
+
+    patch_res = await api_client.patch(
+        f"/api/v1/sessions/{historical_id}",
+        headers=headers,
+        json={"total_processed_frames": 42, "total_counted": 3},
+    )
+    assert patch_res.status_code == 200
+
+    complete_res = await api_client.post(
+        f"/api/v1/sessions/{historical_id}/complete",
+        headers=headers,
+        json={"total_processed_frames": 42, "total_counted": 3},
+    )
+    assert complete_res.status_code == 200
+
+    summary_res = await api_client.get(f"/api/v1/sessions/{historical_id}/summary", headers=headers)
+    assert summary_res.status_code == 200
+    assert summary_res.json()["total_counted"] == 3
+
+    del_res = await api_client.delete(f"/api/v1/sessions/{historical_id}", headers=headers)
+    assert del_res.status_code == 204

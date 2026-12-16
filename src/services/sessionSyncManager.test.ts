@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { VisionFlowApiClient, type FetchLike } from './apiClient';
 import {
   SessionSyncManager,
@@ -1380,4 +1382,33 @@ test('Test J (Frontend): 256-bit CSPRNG token generator, permanent 409/410 non-r
   assert.equal(goneCalls, 1);
 
   manager.dispose();
+});
+
+test('G1: production public assets contain no accidental engineering prompt files', () => {
+  const repoRoot = path.resolve(process.cwd());
+  const publicDir = path.join(repoRoot, 'public');
+  const promptDir = path.join(publicDir, 'assets', 'aistudio');
+  assert.equal(fs.existsSync(promptDir), false);
+
+  const collectedFiles: string[] = [];
+  const walkDir = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkDir(fullPath);
+      } else {
+        collectedFiles.push(path.relative(repoRoot, fullPath));
+      }
+    }
+  };
+
+  walkDir(publicDir);
+  for (const relPath of collectedFiles) {
+    assert.equal(
+      /paste_/i.test(relPath) || /aistudio/i.test(relPath),
+      false,
+      `Accidental prompt asset found in public/: ${relPath}`,
+    );
+  }
 });

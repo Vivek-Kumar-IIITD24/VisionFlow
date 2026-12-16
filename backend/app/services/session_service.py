@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.exceptions import ConflictError, ForbiddenError, GoneError
 from app.core.security import (
-    generate_session_token,
     hash_session_token,
     verify_session_token,
 )
@@ -156,26 +155,19 @@ async def create_analysis_session(
     payload: SessionCreateRequest,
     settings: Settings,
     *,
-    idempotency_key: uuid.UUID | None = None,
-    client_token: str | None = None,
+    idempotency_key: uuid.UUID,
+    client_token: str,
 ) -> tuple[AnalysisSession, str, bool]:
     """Creates or idempotently replays an AnalysisSession.
 
     Returns `(session, raw_access_token, is_replay)`.
-    When `idempotency_key` and `client_token` are provided, the session and its durable
-    `session_creation_keys` record are committed atomically in one database transaction.
+    Both `idempotency_key` and `client_token` are mandatory so the session and its
+    durable `session_creation_keys` record are committed atomically in one transaction.
     """
-    if idempotency_key is None:
-        raw_token = generate_session_token()
-        token_hash = hash_session_token(raw_token, pepper=settings.session_token_pepper)
-        session = _build_session_model(payload, token_hash, uuid.uuid4())
-        db.add(session)
-        await db.commit()
-        await db.refresh(session)
-        return session, raw_token, False
-
-    if client_token is None:
-        raise ValueError("client_token is required when idempotency_key is provided.")
+    if not isinstance(idempotency_key, uuid.UUID):
+        raise ValueError("idempotency_key must be a valid UUID.")
+    if not client_token:
+        raise ValueError("client_token is required for idempotent session creation.")
 
     token_hash = hash_session_token(client_token, pepper=settings.session_token_pepper)
     fingerprint = compute_session_create_fingerprint(payload)
