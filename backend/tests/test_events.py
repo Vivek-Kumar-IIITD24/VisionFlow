@@ -166,3 +166,52 @@ async def test_rejects_oversized_batch_and_invalid_payloads(api_client: AsyncCli
         json={"events": [_make_event(class_name="Airplane")]},
     )
     assert bad_cls.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_configured_max_event_batch_size_enforced(
+    db_manager_fixture: object,
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from app.core.config import Settings
+    from app.database.session import DatabaseManager, get_db_session
+    from app.main import create_app
+    from httpx import ASGITransport
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(db_manager_fixture, DatabaseManager)
+    small_batch_settings = Settings(
+        environment="test",
+        database_url="sqlite+aiosqlite:///:memory:",
+        cors_origins="http://localhost:3000",
+        session_token_pepper="test-pepper-secret",
+        max_event_batch_size=2,
+    )
+    app = create_app(settings_override=small_batch_settings)
+
+    async def _override_db() -> AsyncIterator[AsyncSession]:
+        async with db_manager_fixture.session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        session_id, headers = await _create_session(client)
+
+        too_many = await client.post(
+            f"/api/v1/sessions/{session_id}/events/batch",
+            headers=headers,
+            json={"events": [_make_event(track_id=i) for i in range(3)]},
+        )
+        assert too_many.status_code == 422
+        assert too_many.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        within_limit = await client.post(
+            f"/api/v1/sessions/{session_id}/events/batch",
+            headers=headers,
+            json={"events": [_make_event(track_id=i) for i in range(2)]},
+        )
+        assert within_limit.status_code == 200
+        assert within_limit.json()["accepted"] == 2

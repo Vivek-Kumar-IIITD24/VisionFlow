@@ -85,9 +85,15 @@ VisionFlow keeps **100% of video decoding, Classical Computer Vision, YOLOX-Tiny
 | `DB_ECHO` | Backend (`DatabaseManager`) | SQL query logging (rejected if `true` in production) | Optional (`false`) | `false` | Must be `false` | No |
 | `CORS_ORIGINS` | Backend (`CORSMiddleware`) | Comma-separated allowed browser origins | **Yes in prod** | `http://localhost:3000,http://127.0.0.1:3000` | Exact Vercel origin(s), e.g. `https://visionflow.vercel.app` (never `*`) | No |
 | `ENABLE_DOCS` | Backend (`FastAPI`) | Exposes `/docs` and `/openapi.json` | Optional (`false` in prod) | `true` | `false` | No |
-| `SESSION_TOKEN_PEPPER` | Backend (`security.py`) | Server-side HMAC-SHA256 key for session token hashes | Recommended in prod | *(blank in local dev)* | Generated 32+ char secret (`generateValue: true` in `render.yaml`) | **Yes** |
-| `MAX_EVENT_BATCH_SIZE` | Backend (`events.py`) | Max events per batch (`1..100`) | Optional (`100`) | `100` | `100` | No |
+| `SESSION_TOKEN_PEPPER` | Backend (`security.py`) | Server-side HMAC-SHA256 key for session token hashes (rotating invalidates active anonymous sessions) | **Yes in prod** | *(blank optional in local dev)* | **Required >= 32 non-whitespace chars** (`generateValue: true` in `render.yaml`) | **Yes** |
+| `MAX_EVENT_BATCH_SIZE` | Backend (`events.py`) | Enforced max events per batch (`1..100`) | Optional (`100`) | `100` | `100` | No |
 | `MAX_REQUEST_BODY_BYTES` | Backend (`MaxBodySizeMiddleware`) | Streaming request body limit (`1024..5242880`) | Optional (`524288`) | `524288` | `524288` (512 KB) | No |
+| `RATE_LIMIT_ENABLED` | Backend (`RateLimitMiddleware`) | Enables single-instance in-memory sliding-window rate limiting on write routes | Optional (`true`) | `true` | `true` | No |
+| `TRUST_PROXY_HEADERS` | Backend (`RateLimitMiddleware`) | Uses rightmost `X-Forwarded-For` hop only when socket peer is a non-public proxy network | Optional (`false`) | `false` | `true` behind Render ingress; `false` if directly exposed | No |
+| `TRUSTED_PROXY_HOPS` | Backend (`RateLimitMiddleware`) | Number of trusted reverse-proxy hops from right of `X-Forwarded-For` (`1..5`) | Optional (`1`) | `1` | `1` on Render | No |
+| `RATE_LIMIT_SESSION_CREATE_PER_MIN` | Backend (`RateLimitMiddleware`) | Max `POST /api/v1/sessions` requests per client IP per minute | Optional (`30`) | `30` | `30` (or tuned per traffic) | No |
+| `RATE_LIMIT_EVENT_BATCH_PER_MIN` | Backend (`RateLimitMiddleware`) | Max `POST /api/v1/sessions/{id}/events/batch` requests per client IP per minute | Optional (`120`) | `120` | `120` | No |
+| `RATE_LIMIT_WRITE_PER_MIN` | Backend (`RateLimitMiddleware`) | Max `PATCH`/`/complete`/`DELETE`/Comparison write requests per client IP per minute | Optional (`120`) | `120` | `120` | No |
 | `POSTGRES_USER` | Compose PostgreSQL | Local Compose DB username | Local Docker only | `visionflow` | Not used in Render | **Yes** |
 | `POSTGRES_PASSWORD` | Compose PostgreSQL | Local Compose DB password | Local Docker only | `visionflow_local_dev` | Not used in Render | **Yes** |
 | `POSTGRES_DB` | Compose PostgreSQL | Local Compose DB name | Local Docker only | `visionflow` | Not used in Render | No |
@@ -172,7 +178,8 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 2. Confirm `render.yaml` creates `visionflow-api` (`runtime: docker`, `dockerfilePath: ./backend/Dockerfile`, `dockerContext: ./backend`).
 3. Verify settings:
    - `ENVIRONMENT=production`, `DEBUG=false`, `ENABLE_DOCS=false`, `LOG_LEVEL=INFO`
-   - `SESSION_TOKEN_PEPPER` auto-generated (`generateValue: true`)
+   - `SESSION_TOKEN_PEPPER` auto-generated (`generateValue: true`); **must be >= 32 non-whitespace characters** when `ENVIRONMENT=production`. Warning: rotating `SESSION_TOKEN_PEPPER` changes HMAC-SHA256 token digests and invalidates active anonymous session tokens (`403 Forbidden`).
+   - `TRUST_PROXY_HEADERS=true` (with `TRUSTED_PROXY_HOPS=1`) should be set in Render Dashboard if you want per-client rate limiting behind Render's proxy; note that the built-in limiter is **single-instance in-memory** (counters reset on restart and are not shared across multiple replicas—add Cloudflare/edge or Redis rate limiting before scaling beyond 1 backend instance).
    - `preDeployCommand: alembic upgrade head`
    - `healthCheckPath: /health/ready`
    - Start command binds `0.0.0.0:$PORT` via `exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers`.
@@ -184,7 +191,7 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 1. In the Blueprint (`render.yaml`), `visionflow-postgres` provisions PostgreSQL 16 and injects `DATABASE_URL` into `visionflow-api` via `fromDatabase` (Render internal private network).
 2. In `ENVIRONMENT=production`, `DATABASE_URL` **must** point to managed PostgreSQL: startup validation rejects SQLite, `localhost`/`127.0.0.1`/`::1` loopback hosts, and local development credentials (`visionflow:visionflow`, `visionflow:visionflow_local_dev`, `postgres:postgres`) without logging or exposing DSNs.
 3. Review plan tier explicitly (`free` expires after its evaluation window; select a persistent paid tier for production).
-4. `normalize_async_database_url()` automatically converts `postgres://` / `postgresql://` and `?sslmode=require` to `postgresql+asyncpg://...?ssl=require` for FastAPI while preserving `postgresql+psycopg2://` + `sslmode=` for Alembic.
+4. `normalize_async_database_url()` automatically converts `postgres://` / `postgresql://` and `?sslmode=require` to `postgresql+asyncpg://...?ssl=require` for FastAPI, and `normalize_sync_database_url()` converts `postgresql+asyncpg://` and `?ssl=` back to `postgresql+psycopg2://` + `sslmode=` for Alembic.
 
 ---
 
@@ -247,7 +254,9 @@ curl -i -X OPTIONS https://YOUR-RENDER-BACKEND.onrender.com/api/v1/sessions \
 
 - [ ] No real secrets or `.env` files committed to Git (`.gitignore` protects `.env` and `.env.*`).
 - [ ] `ENVIRONMENT=production`, `DEBUG=false`, `DB_ECHO=false`, and `ENABLE_DOCS=false` on Render.
-- [ ] Unique `SESSION_TOKEN_PEPPER` generated on Render.
+- [ ] Unique 32+ char `SESSION_TOKEN_PEPPER` generated on Render (startup refuses weaker/blank peppers in production).
 - [ ] `CORS_ORIGINS` restricted to exact HTTPS Vercel origin(s); no `*`.
+- [ ] Single-instance rate limiting enabled (`RATE_LIMIT_ENABLED=true`) and `TRUST_PROXY_HEADERS=true` configured only behind Render's trusted proxy; plan edge/Redis rate limiting before scaling beyond 1 backend replica.
+- [ ] All API responses emit `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 - [ ] No private secrets or DB URLs in any `VITE_*` variable or `dist/`.
 - [ ] Video files and webcam frames stay 100% browser-local; raw Bearer tokens stay in current-tab JS memory only and are hashed server-side (`compare_digest`) without appearing in logs.

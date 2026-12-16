@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, status
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
 from app.core.security import get_authorized_session
 from app.database.models.analysis_session import AnalysisSession
 from app.database.session import get_db_session
@@ -30,8 +32,22 @@ async def ingest_event_batch(
     payload: VehicleEventBatchRequest,
     session: AnalysisSession = Depends(get_authorized_session),
     db: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
 ) -> VehicleEventBatchResponse:
-    """Ingests up to 100 crossing events idempotently within a database transaction."""
+    """Ingests up to MAX_EVENT_BATCH_SIZE crossing events idempotently within a DB transaction."""
+    if len(payload.events) > settings.max_event_batch_size:
+        raise RequestValidationError(
+            [
+                {
+                    "loc": ("body", "events"),
+                    "msg": (
+                        f"Batch size {len(payload.events)} exceeds configured "
+                        f"MAX_EVENT_BATCH_SIZE ({settings.max_event_batch_size})."
+                    ),
+                    "type": "too_long",
+                }
+            ]
+        )
     return await ingest_vehicle_event_batch(db, session, payload.events)
 
 

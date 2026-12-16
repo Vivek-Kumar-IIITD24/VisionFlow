@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import uuid
 from datetime import datetime
@@ -14,12 +15,68 @@ from app.core.security import sanitize_display_label
 SourceType = Literal["upload", "synthetic_sample", "webcam"]
 DetectorMethod = Literal["classical", "yolox"]
 
+MAX_SETTINGS_JSON_BYTES = 16_384
+MAX_SETTINGS_JSON_DEPTH = 6
+MAX_SETTINGS_JSON_NODES = 128
+
 
 def _check_finite_non_negative(value: float | None) -> float | None:
     if value is None:
         return None
     if not math.isfinite(value) or value < 0:
         raise ValueError("Value must be a finite non-negative number.")
+    return value
+
+
+def _validate_settings_json_value(value: dict[str, Any]) -> dict[str, Any]:
+    """Bounds settings_json depth, node count, JSON types, finite numbers, and serialized size."""
+    node_count = 0
+
+    def _walk(node: Any, depth: int) -> None:
+        nonlocal node_count
+        node_count += 1
+        if node_count > MAX_SETTINGS_JSON_NODES:
+            raise ValueError(
+                f"settings_json exceeds maximum of {MAX_SETTINGS_JSON_NODES} entries/items."
+            )
+
+        if node is None or isinstance(node, bool | int | str):
+            return
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError("settings_json must not contain non-finite numbers.")
+            return
+        if isinstance(node, dict):
+            if depth > MAX_SETTINGS_JSON_DEPTH:
+                raise ValueError(
+                    f"settings_json exceeds maximum nesting depth of {MAX_SETTINGS_JSON_DEPTH}."
+                )
+            for key, item in node.items():
+                if not isinstance(key, str):
+                    raise ValueError("settings_json object keys must be strings.")
+                _walk(item, depth + 1)
+            return
+        if isinstance(node, list):
+            if depth > MAX_SETTINGS_JSON_DEPTH:
+                raise ValueError(
+                    f"settings_json exceeds maximum nesting depth of {MAX_SETTINGS_JSON_DEPTH}."
+                )
+            for item in node:
+                _walk(item, depth + 1)
+            return
+        raise ValueError("settings_json contains an unsupported non-JSON value type.")
+
+    _walk(value, 1)
+
+    try:
+        serialized = json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("settings_json must be valid finite JSON.") from exc
+
+    if len(serialized.encode("utf-8")) > MAX_SETTINGS_JSON_BYTES:
+        raise ValueError(
+            f"settings_json exceeds maximum serialized size of {MAX_SETTINGS_JSON_BYTES} bytes."
+        )
     return value
 
 
@@ -52,6 +109,11 @@ class SessionCreateRequest(BaseModel):
         cleaned = value.strip()
         return cleaned if cleaned else None
 
+    @field_validator("settings_json")
+    @classmethod
+    def _validate_settings_json(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_settings_json_value(value)
+
 
 class SessionUpdateRequest(BaseModel):
     """Permitted summary fields updatable during an active analysis session."""
@@ -70,6 +132,13 @@ class SessionUpdateRequest(BaseModel):
     p95_pipeline_latency_ms: float | None = Field(default=None, ge=0.0, le=600_000.0)
     estimated_dropped_frames: int | None = Field(default=None, ge=0, le=100_000_000)
     average_road_occupancy_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+
+    @field_validator("settings_json")
+    @classmethod
+    def _validate_settings_json(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return _validate_settings_json_value(value)
 
     @field_validator(
         "average_processing_fps",

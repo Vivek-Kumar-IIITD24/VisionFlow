@@ -26,7 +26,7 @@ flowchart LR
     end
 
     subgraph API["FastAPI Backend (Python 3.12 + Uvicorn)"]
-        MW["CORS + Max Body Size +\nCorrelation Logging Middleware"]
+        MW["Logging + Security Headers + CORS +\nRate Limit + Max Body Size Middleware"]
         Auth["Session Token Ownership\n(SHA-256 / HMAC + compare_digest)"]
         Routes["/health/* & /api/v1/* Routers"]
         Services["Session / Event / Comparison\nTransactional Services"]
@@ -77,7 +77,7 @@ VisionFlow uses **anonymous session-scoped Bearer tokens** paired with **durable
 2. **Why Key + Token Must Be Reused Across Retries**:
    - If the backend commits a new session into PostgreSQL and the HTTP response is lost before reaching the browser, the client retries `POST /api/v1/sessions` with the **exact same `Idempotency-Key` header, `Authorization: Bearer <token>` header, and frozen payload**. Because the browser already holds the credential in memory, the backend can authenticate the retry and return the original session without storing the raw token or creating a duplicate orphan row.
 3. **Atomic Creation, Hashing & Duplicate Detection**:
-   - The server computes a salted/peppered 64-character hex digest (`HMAC-SHA256` with `SESSION_TOKEN_PEPPER` when configured, or `SHA-256` otherwise) and a canonical SHA-256 `request_fingerprint` of the validated creation payload.
+   - The server computes a salted/peppered 64-character hex digest (`HMAC-SHA256` with `SESSION_TOKEN_PEPPER`—required `>= 32` non-whitespace chars in `ENVIRONMENT=production`, optional in development/test) and a canonical SHA-256 `request_fingerprint` of the validated creation payload. **Pepper rotation notice**: rotating `SESSION_TOKEN_PEPPER` changes the HMAC digest for every token and invalidates existing active anonymous sessions (`403 Forbidden`); key rotation is intentionally not implemented for ephemeral anonymous sessions.
    - The `AnalysisSession` row and `SessionCreationKey` row are committed **atomically in one database transaction**. Raw Bearer tokens are **never persisted** in either table and never written to server logs.
    - When an existing `idempotency_key` is seen, the backend validates in strict security order:
      1. **Credential check first (constant-time `hmac.compare_digest`)**: mismatches immediately return `403 Forbidden` without revealing whether the payload matched, whether the session was deleted, or any session ID / token hash.
@@ -94,6 +94,8 @@ VisionFlow uses **anonymous session-scoped Bearer tokens** paired with **durable
 - Anonymous session tokens provide **session ownership isolation** (preventing another caller from guessing a UUID to read, mutate, or delete someone else's session), **not** multi-device user accounts, password authentication, or cross-browser session recovery.
 - **Why Browser Memory Remains the Only Token Storage Location**: Avoiding `localStorage` and `sessionStorage` prevents session tokens from persisting on shared devices or being trivially exfiltrated from Web Storage.
 - **Current-Tab Session History Limitation**: Because session tokens and local session mappings live exclusively in browser JavaScript memory, **reloading or closing the browser tab clears those tokens and clears the Session History list**. Previously saved backend records remain in PostgreSQL until deleted, and cannot be rediscovered after a reload without an account system (planned as a future enhancement rather than weakening token storage).
+- **Single-Instance Rate Limiting Limitation**: Write endpoints are protected by a bounded in-memory sliding-window limiter (`RateLimitMiddleware`) without adding external Redis dependencies. Counters reset on process restart and are not shared across multiple replicas; horizontal scaling requires edge/WAF or Redis-backed distributed rate limiting.
+- **API Response Security Headers**: `SecurityHeadersMiddleware` attaches `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` to all HTTP responses (`2xx`, `4xx` including `413`/`429`, and `5xx`).
 
 ---
 

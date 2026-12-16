@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -17,7 +17,29 @@ from app.api.v1.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import PayloadTooLargeError, register_exception_handlers
 from app.core.logging import RequestLoggingMiddleware, configure_logging
+from app.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from app.database.session import db_manager
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding defensive security and cache headers to all responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers["X-Content-Type-Options"] = "nosniff"
+                response_headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
 
 
 class MaxBodySizeMiddleware:
@@ -142,21 +164,26 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    rate_limiter = SlidingWindowRateLimiter()
     app.state.settings = settings
+    app.state.rate_limiter = rate_limiter
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings_override
 
     # Starlette executes middleware in reverse registration order:
-    # RequestLoggingMiddleware -> CORSMiddleware -> MaxBodySizeMiddleware -> FastAPI routes
+    # RequestLoggingMiddleware -> SecurityHeadersMiddleware -> CORSMiddleware
+    # -> RateLimitMiddleware -> MaxBodySizeMiddleware -> FastAPI routes
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
+    app.add_middleware(RateLimitMiddleware, limiter=rate_limiter, settings=settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.parsed_cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
-        expose_headers=["X-Request-ID"],
+        expose_headers=["X-Request-ID", "Retry-After"],
     )
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestLoggingMiddleware)
 
     register_exception_handlers(app, is_production=settings.is_production)

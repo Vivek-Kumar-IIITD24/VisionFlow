@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -12,6 +13,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DEV_DATABASE_URL = "postgresql+asyncpg://visionflow:visionflow@localhost:5432/visionflow"
 DEFAULT_DEV_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+MIN_PRODUCTION_PEPPER_CHARS = 32
 _POSTGRES_SCHEMES = {
     "postgres",
     "postgresql",
@@ -52,6 +54,33 @@ def _translate_asyncpg_query_params(url: str) -> str:
     )
 
 
+def _translate_psycopg2_query_params(url: str) -> str:
+    """Translates asyncpg query params (e.g., ssl) back to libpq/psycopg2 sslmode syntax."""
+    parsed = urlsplit(url)
+    if not parsed.query:
+        return url
+
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    keys = {k.lower() for k, _ in params}
+    updated: list[tuple[str, str]] = []
+    for key, val in params:
+        if key.lower() == "ssl":
+            if "sslmode" not in keys and val:
+                updated.append(("sslmode", val))
+            continue
+        updated.append((key, val))
+
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            urlencode(updated),
+            parsed.fragment,
+        )
+    )
+
+
 def normalize_async_database_url(raw_url: str) -> str:
     """Normalizes hosting-provider PostgreSQL URLs to SQLAlchemy asyncpg syntax.
 
@@ -77,13 +106,16 @@ def normalize_sync_database_url(raw_url: str) -> str:
     """Normalizes a database URL for synchronous Alembic migration commands."""
     url = raw_url.strip()
     if url.startswith("postgres://"):
-        return "postgresql+psycopg2://" + url[len("postgres://") :]
-    if url.startswith("postgresql+asyncpg://"):
-        return "postgresql+psycopg2://" + url[len("postgresql+asyncpg://") :]
-    if url.startswith("postgresql://"):
-        return "postgresql+psycopg2://" + url[len("postgresql://") :]
-    if url.startswith("sqlite+aiosqlite://"):
+        url = "postgresql+psycopg2://" + url[len("postgres://") :]
+    elif url.startswith("postgresql+asyncpg://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql+asyncpg://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+    elif url.startswith("sqlite+aiosqlite://"):
         return "sqlite://" + url[len("sqlite+aiosqlite://") :]
+
+    if url.startswith("postgresql+psycopg2://"):
+        return _translate_psycopg2_query_params(url)
     return url
 
 
@@ -191,7 +223,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     # Database connection (injected via DATABASE_URL in Docker/Render/CI)
-    database_url: str = Field(default=DEFAULT_DEV_DATABASE_URL)
+    database_url: str = Field(default=DEFAULT_DEV_DATABASE_URL, repr=False)
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_echo: bool = False
@@ -203,12 +235,21 @@ class Settings(BaseSettings):
     # API documentation toggle (disabled by default when ENVIRONMENT=production unless explicit)
     enable_docs: bool | None = None
 
-    # Optional server-side pepper for session token HMAC-SHA256 hashing
-    session_token_pepper: str = ""
+    # Server-side HMAC pepper for session token hashing (mandatory >= 32 chars in production).
+    # Rotating this value changes derived token hashes and invalidates active anonymous sessions.
+    session_token_pepper: str = Field(default="", repr=False)
 
     # Request guardrails
     max_event_batch_size: int = Field(default=100, ge=1, le=100)
     max_request_body_bytes: int = Field(default=512 * 1024, ge=1024, le=5 * 1024 * 1024)
+
+    # Single-instance in-memory API rate limiting & reverse-proxy IP trust settings
+    rate_limit_enabled: bool = True
+    trust_proxy_headers: bool = False
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=5)
+    rate_limit_session_create_per_min: int = Field(default=30, ge=1, le=10_000)
+    rate_limit_event_batch_per_min: int = Field(default=120, ge=1, le=10_000)
+    rate_limit_write_per_min: int = Field(default=120, ge=1, le=10_000)
 
     @field_validator("database_url")
     @classmethod
@@ -227,6 +268,12 @@ class Settings(BaseSettings):
         if self.db_echo:
             raise ValueError("DB_ECHO must be disabled (false) in production.")
         _validate_production_database_url(self.database_url)
+        compact_pepper = re.sub(r"\s+", "", self.session_token_pepper)
+        if len(compact_pepper) < MIN_PRODUCTION_PEPPER_CHARS:
+            raise ValueError(
+                "SESSION_TOKEN_PEPPER must contain at least "
+                f"{MIN_PRODUCTION_PEPPER_CHARS} non-whitespace characters in production."
+            )
         raw_items = [item.strip() for item in self.cors_origins.split(",") if item.strip()]
         if not raw_items:
             raise ValueError(

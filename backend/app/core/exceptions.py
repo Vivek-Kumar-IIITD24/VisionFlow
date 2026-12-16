@@ -16,11 +16,18 @@ logger = logging.getLogger("visionflow.errors")
 class AppError(Exception):
     """Base domain error with explicit HTTP status and machine-readable code."""
 
-    def __init__(self, message: str, status_code: int = 400, code: str = "BAD_REQUEST") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        code: str = "BAD_REQUEST",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.code = code
+        self.headers = headers
 
 
 class UnauthorizedError(AppError):
@@ -74,6 +81,20 @@ class PayloadTooLargeError(AppError):
         )
 
 
+class RateLimitExceededError(AppError):
+    def __init__(
+        self,
+        retry_after_seconds: int,
+        message: str = "Rate limit exceeded for this endpoint. Please retry shortly.",
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="RATE_LIMIT_EXCEEDED",
+            headers={"Retry-After": str(max(1, retry_after_seconds))},
+        )
+
+
 def _error_payload(
     request: Request,
     code: str,
@@ -97,11 +118,15 @@ def register_exception_handlers(app: FastAPI, *, is_production: bool) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        headers: dict[str, str] = {}
+        if exc.status_code == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+        if exc.headers:
+            headers.update(exc.headers)
         return JSONResponse(
             status_code=exc.status_code,
             content=_error_payload(request, exc.code, exc.message),
-            headers=headers,
+            headers=headers or None,
         )
 
     @app.exception_handler(HTTPException)

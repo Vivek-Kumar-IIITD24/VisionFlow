@@ -114,17 +114,20 @@ async def test_authorization_token_is_never_logged(
 async def test_production_settings_reject_wildcard_cors_and_disable_docs() -> None:
     from pydantic import ValidationError
 
+    valid_pepper = "prod-strong-pepper-secret-0123456789abcdef"
     with pytest.raises(ValidationError):
         Settings(
             environment="production",
             database_url="postgresql+asyncpg://prod_user:strong_pass@db.internal:5432/visionflow",
             cors_origins="*,https://visionflow.vercel.app",
+            session_token_pepper=valid_pepper,
         )
 
     prod_settings = Settings(
         environment="production",
         database_url="postgresql+asyncpg://prod_user:strong_pass@db.internal:5432/visionflow",
         cors_origins="https://visionflow.vercel.app",
+        session_token_pepper=valid_pepper,
     )
     assert prod_settings.parsed_cors_origins == ["https://visionflow.vercel.app"]
     assert prod_settings.docs_enabled is False
@@ -352,3 +355,399 @@ async def test_fastapi_chunked_stream_without_content_length_rejected_with_413(
             },
         )
         assert res_ok.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_rate_limiting_enforces_429_and_exempts_health_and_preflight(
+    db_manager_fixture: object,
+) -> None:
+    from collections.abc import AsyncIterator
+    from datetime import UTC, datetime
+
+    from app.database.session import DatabaseManager, get_db_session
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(db_manager_fixture, DatabaseManager)
+    origin = "http://localhost:3000"
+    limited_settings = Settings(
+        environment="test",
+        database_url="sqlite+aiosqlite:///:memory:",
+        cors_origins=origin,
+        session_token_pepper="test-pepper-secret",
+        rate_limit_session_create_per_min=2,
+        rate_limit_event_batch_per_min=2,
+        rate_limit_write_per_min=3,
+    )
+    app = create_app(settings_override=limited_settings)
+
+    async def _override_db() -> AsyncIterator[AsyncSession]:
+        async with db_manager_fixture.session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        tokens: list[tuple[str, str]] = []
+        for idx in range(2):
+            tok = secrets.token_urlsafe(32)
+            res = await client.post(
+                "/api/v1/sessions",
+                headers={
+                    "Origin": origin,
+                    "Idempotency-Key": str(uuid.uuid4()),
+                    "Authorization": f"Bearer {tok}",
+                },
+                json={
+                    "source_type": "upload",
+                    "source_label": f"rl_{idx}.mp4",
+                    "detector_method": "classical",
+                },
+            )
+            assert res.status_code == 201
+            tokens.append((res.json()["session"]["id"], tok))
+
+        # 3rd session creation hits strict limit -> 429 + Retry-After + CORS + security headers
+        blocked_create = await client.post(
+            "/api/v1/sessions",
+            headers={
+                "Origin": origin,
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+            },
+            json={
+                "source_type": "upload",
+                "source_label": "rl_blocked.mp4",
+                "detector_method": "classical",
+            },
+        )
+        assert blocked_create.status_code == 429
+        assert int(blocked_create.headers["retry-after"]) >= 1
+        assert blocked_create.headers.get("access-control-allow-origin") == origin
+        assert blocked_create.headers.get("x-content-type-options") == "nosniff"
+        assert blocked_create.headers.get("cache-control") == "no-store"
+        assert "X-Request-ID" in blocked_create.headers
+        assert blocked_create.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+        assert blocked_create.json()["error"]["request_id"] is not None
+
+        # Health endpoints & CORS preflight remain exempt even when write quotas are exhausted
+        assert (await client.get("/health/live")).status_code == 200
+        assert (await client.get("/health/ready")).status_code == 200
+        pre = await client.options(
+            "/api/v1/sessions",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+        )
+        assert pre.status_code == 200
+
+        sid, tok = tokens[0]
+        auth_headers = {"Authorization": f"Bearer {tok}", "Origin": origin}
+
+        # Event batch has its own higher quota (2 in this test config)
+        now_iso = datetime.now(UTC).isoformat()
+        for idx in range(2):
+            ev_ok = await client.post(
+                f"/api/v1/sessions/{sid}/events/batch",
+                headers=auth_headers,
+                json={
+                    "events": [
+                        {
+                            "client_event_id": str(uuid.uuid4()),
+                            "track_id": idx + 1,
+                            "frame_index": 10 + idx,
+                            "class_name": "Moving Object",
+                            "source": "classical",
+                            "direction": "down",
+                            "orientation": "horizontal",
+                            "crossing_polarity": "negative_to_positive",
+                            "centroid_x": 200.0,
+                            "centroid_y": 400.0,
+                            "width": 60.0,
+                            "height": 40.0,
+                            "event_timestamp": now_iso,
+                        }
+                    ]
+                },
+            )
+            assert ev_ok.status_code == 200
+
+        ev_blocked = await client.post(
+            f"/api/v1/sessions/{sid}/events/batch",
+            headers=auth_headers,
+            json={
+                "events": [
+                    {
+                        "client_event_id": str(uuid.uuid4()),
+                        "track_id": 99,
+                        "frame_index": 99,
+                        "class_name": "Moving Object",
+                        "source": "classical",
+                        "direction": "down",
+                        "orientation": "horizontal",
+                        "crossing_polarity": "negative_to_positive",
+                        "centroid_x": 200.0,
+                        "centroid_y": 400.0,
+                        "width": 60.0,
+                        "height": 40.0,
+                        "event_timestamp": now_iso,
+                    }
+                ]
+            },
+        )
+        assert ev_blocked.status_code == 429
+        assert int(ev_blocked.headers["retry-after"]) >= 1
+        assert ev_blocked.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+
+        # Other write routes (PATCH, comparison-runs, /complete, DELETE) share write bucket (3)
+        patch_ok = await client.patch(
+            f"/api/v1/sessions/{sid}",
+            headers=auth_headers,
+            json={"total_counted": 1},
+        )
+        assert patch_ok.status_code == 200
+
+        comp_ok = await client.post(
+            "/api/v1/comparison-runs",
+            headers=auth_headers,
+            json={
+                "session_id": sid,
+                "client_run_id": "rl-comp-1",
+                "method": "classical",
+                "model_name": "Adaptive Single-Gaussian",
+                "execution_provider": "canvas-cpu",
+                "source_label": "rl_0.mp4",
+                "video_resolution": "1280x720",
+                "roi_config": "35%-95%",
+                "counting_line_config": "horizontal @ 60%",
+                "frames_processed": 10,
+                "processing_fps": 20.0,
+                "average_pipeline_latency_ms": 15.0,
+                "p95_pipeline_latency_ms": 20.0,
+                "total_detections": 10,
+                "total_counted": 1,
+                "directional_counts_json": {"positive": 1, "negative": 0},
+                "class_counts_json": {"Moving Object": 1},
+                "recorded_at": now_iso,
+            },
+        )
+        assert comp_ok.status_code == 201
+
+        complete_ok = await client.post(
+            f"/api/v1/sessions/{sid}/complete",
+            headers=auth_headers,
+            json={"total_counted": 1},
+        )
+        assert complete_ok.status_code == 200
+
+        del_blocked = await client.delete(f"/api/v1/sessions/{sid}", headers=auth_headers)
+        assert del_blocked.status_code == 429
+        assert int(del_blocked.headers["retry-after"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_prevents_x_forwarded_for_spoofing(
+    db_manager_fixture: object,
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from app.core.rate_limit import resolve_client_ip
+    from app.database.session import DatabaseManager, get_db_session
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    # 1. Unit assertions on proxy-aware IP extraction
+    assert (
+        resolve_client_ip(
+            {
+                "type": "http",
+                "client": ("198.51.100.10", 12345),
+                "headers": [(b"x-forwarded-for", b"1.2.3.4")],
+            },
+            trust_proxy_headers=False,
+        )
+        == "198.51.100.10"
+    )
+    assert (
+        resolve_client_ip(
+            {
+                "type": "http",
+                "client": ("100.64.0.5", 443),
+                "headers": [(b"x-forwarded-for", b"203.0.113.1, 198.51.100.7")],
+            },
+            trust_proxy_headers=True,
+            trusted_proxy_hops=1,
+        )
+        == "198.51.100.7"
+    )
+    assert (
+        resolve_client_ip(
+            {
+                "type": "http",
+                "client": ("8.8.8.8", 443),
+                "headers": [(b"x-forwarded-for", b"1.2.3.4")],
+            },
+            trust_proxy_headers=True,
+            trusted_proxy_hops=1,
+        )
+        == "8.8.8.8"
+    )
+
+    # 2. HTTP integration: rotating X-Forwarded-For headers cannot bypass default limiter
+    assert isinstance(db_manager_fixture, DatabaseManager)
+    settings = Settings(
+        environment="test",
+        database_url="sqlite+aiosqlite:///:memory:",
+        cors_origins="http://localhost:3000",
+        session_token_pepper="test-pepper-secret",
+        trust_proxy_headers=False,
+        rate_limit_session_create_per_min=2,
+    )
+    app = create_app(settings_override=settings)
+
+    async def _override_db() -> AsyncIterator[AsyncSession]:
+        async with db_manager_fixture.session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        statuses = []
+        for idx in range(3):
+            res = await client.post(
+                "/api/v1/sessions",
+                headers={
+                    "Idempotency-Key": str(uuid.uuid4()),
+                    "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+                    "X-Forwarded-For": f"192.0.2.{idx + 1}",
+                },
+                json={
+                    "source_type": "upload",
+                    "source_label": "spoof.mp4",
+                    "detector_method": "classical",
+                },
+            )
+            statuses.append(res.status_code)
+        assert statuses == [201, 201, 429]
+
+
+@pytest.mark.asyncio
+async def test_security_headers_present_across_all_response_classes(
+    db_manager_fixture: object,
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from app.database.session import DatabaseManager, get_db_session
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(db_manager_fixture, DatabaseManager)
+    prod_settings = Settings(
+        environment="production",
+        database_url="postgresql+asyncpg://prod_user:strong_pass@db.internal:5432/visionflow",
+        cors_origins="https://visionflow.vercel.app",
+        session_token_pepper="prod-strong-pepper-secret-0123456789abcdef",
+        rate_limit_session_create_per_min=2,
+    )
+    app = create_app(settings_override=prod_settings)
+
+    async def _override_db() -> AsyncIterator[AsyncSession]:
+        async with db_manager_fixture.session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = _override_db
+
+    @app.get("/api/v1/_test_500")
+    async def _trigger_500() -> dict[str, str]:
+        raise RuntimeError("sensitive internal trace")
+
+    from httpx import Response
+
+    def _assert_sec_headers(resp: Response) -> None:
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("cache-control") == "no-store"
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 200 & OPTIONS preflight
+        r_live = await client.get("/health/live")
+        assert r_live.status_code == 200
+        _assert_sec_headers(r_live)
+
+        r_pre = await client.options(
+            "/api/v1/sessions",
+            headers={
+                "Origin": "https://visionflow.vercel.app",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert r_pre.status_code == 200
+        _assert_sec_headers(r_pre)
+
+        # 201
+        tok = secrets.token_urlsafe(32)
+        r_201 = await client.post(
+            "/api/v1/sessions",
+            headers={
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {tok}",
+            },
+            json={
+                "source_type": "upload",
+                "source_label": "headers.mp4",
+                "detector_method": "classical",
+            },
+        )
+        assert r_201.status_code == 201
+        _assert_sec_headers(r_201)
+
+        # 401 & 404 & 422
+        r_401 = await client.get(f"/api/v1/sessions/{uuid.uuid4()}")
+        assert r_401.status_code == 401
+        _assert_sec_headers(r_401)
+
+        r_404 = await client.get(
+            f"/api/v1/sessions/{uuid.uuid4()}",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r_404.status_code == 404
+        _assert_sec_headers(r_404)
+
+        r_422 = await client.post(
+            "/api/v1/sessions",
+            headers={
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+            },
+            json={"source_type": "invalid"},
+        )
+        assert r_422.status_code == 422
+        _assert_sec_headers(r_422)
+
+        # 413
+        r_413 = await client.post(
+            "/api/v1/sessions",
+            content=b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": str(2 * 1024 * 1024)},
+        )
+        assert r_413.status_code == 413
+        _assert_sec_headers(r_413)
+
+        # 429
+        r_429 = await client.post(
+            "/api/v1/sessions",
+            headers={
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Authorization": f"Bearer {secrets.token_urlsafe(32)}",
+            },
+            json={
+                "source_type": "upload",
+                "source_label": "headers_limit.mp4",
+                "detector_method": "classical",
+            },
+        )
+        assert r_429.status_code == 429
+        _assert_sec_headers(r_429)
+
+        # 500
+        r_500 = await client.get("/api/v1/_test_500")
+        assert r_500.status_code == 500
+        _assert_sec_headers(r_500)
+        assert "sensitive internal trace" not in r_500.text
