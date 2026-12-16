@@ -182,19 +182,20 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 ## 9. Render Managed PostgreSQL Setup
 
 1. In the Blueprint (`render.yaml`), `visionflow-postgres` provisions PostgreSQL 16 and injects `DATABASE_URL` into `visionflow-api` via `fromDatabase` (Render internal private network).
-2. Review plan tier explicitly (`free` expires after its evaluation window; select a persistent paid tier for production).
-3. `normalize_async_database_url()` automatically converts `postgres://` / `postgresql://` and `?sslmode=require` to `postgresql+asyncpg://...?ssl=require` for FastAPI while preserving `postgresql+psycopg2://` + `sslmode` for Alembic.
+2. In `ENVIRONMENT=production`, `DATABASE_URL` **must** point to managed PostgreSQL: startup validation rejects SQLite, `localhost`/`127.0.0.1`/`::1` loopback hosts, and local development credentials (`visionflow:visionflow`, `visionflow:visionflow_local_dev`, `postgres:postgres`) without logging or exposing DSNs.
+3. Review plan tier explicitly (`free` expires after its evaluation window; select a persistent paid tier for production).
+4. `normalize_async_database_url()` automatically converts `postgres://` / `postgresql://` and `?sslmode=require` to `postgresql+asyncpg://...?ssl=require` for FastAPI while preserving `postgresql+psycopg2://` + `sslmode=` for Alembic.
 
 ---
 
 ## 10. Production CORS Configuration
 
-1. In Render Dashboard -> `visionflow-api` -> **Environment**, set `CORS_ORIGINS` to your exact Vercel HTTPS origin(s), e.g.:
+1. `Settings.cors_origins` intentionally defaults to empty so Render cannot silently inherit `http://localhost:3000` when `CORS_ORIGINS` is omitted; in Render Dashboard -> `visionflow-api` -> **Environment**, set `CORS_ORIGINS` explicitly to your exact Vercel HTTPS origin(s), e.g.:
    ```text
    https://visionflow.vercel.app
    ```
-   *(Comma-separated without trailing slashes if you also have a custom domain.)*
-2. Wildcard `*` is stripped in production, and empty `CORS_ORIGINS` fails startup validation cleanly.
+   *(Comma-separated without paths, queries, credentials, or trailing slashes if you also have a custom domain.)*
+2. Production origins **must** use **HTTPS** to prevent cleartext downgrade / token interception across origins; `*`, wildcard host patterns (`https://*.vercel.app`), HTTP origins, and `localhost`/`127.0.0.1`/`::1` all fail startup validation cleanly.
 
 ---
 

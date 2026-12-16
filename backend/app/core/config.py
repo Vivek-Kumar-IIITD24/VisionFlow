@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -11,6 +12,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DEV_DATABASE_URL = "postgresql+asyncpg://visionflow:visionflow@localhost:5432/visionflow"
 DEFAULT_DEV_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+_POSTGRES_SCHEMES = {
+    "postgres",
+    "postgresql",
+    "postgresql+asyncpg",
+    "postgresql+psycopg2",
+}
+_FORBIDDEN_PROD_DB_CREDENTIAL_PAIRS = {
+    ("visionflow", "visionflow"),
+    ("visionflow", "visionflow_local_dev"),
+    ("postgres", "postgres"),
+}
 
 
 def _translate_asyncpg_query_params(url: str) -> str:
@@ -75,6 +87,93 @@ def normalize_sync_database_url(raw_url: str) -> str:
     return url
 
 
+def _is_loopback_or_local_host(hostname: str | None) -> bool:
+    if not hostname:
+        return True
+    lowered = hostname.strip().lower().rstrip(".")
+    if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith(".localhost"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(lowered)
+        return ip_obj.is_loopback or ip_obj.is_unspecified
+    except ValueError:
+        return False
+
+
+def _validate_production_database_url(raw_url: str) -> None:
+    """Validates DATABASE_URL in production without leaking secrets or complete DSNs."""
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ValueError("DATABASE_URL in production is malformed.") from exc
+
+    scheme = parsed.scheme.lower()
+    if scheme.startswith("sqlite"):
+        raise ValueError("SQLite database URLs are forbidden in production.")
+    if scheme not in _POSTGRES_SCHEMES:
+        raise ValueError("DATABASE_URL in production must use a supported PostgreSQL scheme.")
+
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("DATABASE_URL in production contains an invalid port.") from exc
+
+    hostname = parsed.hostname
+    if _is_loopback_or_local_host(hostname):
+        raise ValueError(
+            "DATABASE_URL in production cannot target localhost or loopback addresses."
+        )
+
+    db_name = parsed.path.lstrip("/")
+    if not db_name:
+        raise ValueError("DATABASE_URL in production must include a database name.")
+
+    username = (parsed.username or "").strip().lower()
+    password = parsed.password or ""
+    if (username, password) in _FORBIDDEN_PROD_DB_CREDENTIAL_PAIRS:
+        raise ValueError(
+            "DATABASE_URL in production must not use default local development credentials."
+        )
+
+
+def _validate_production_origin(raw_origin: str) -> str:
+    """Validates a single production CORS origin strictly (HTTPS, host-only, no wildcards)."""
+    origin = raw_origin.strip()
+    if not origin:
+        raise ValueError("Empty CORS origin entry is invalid in production.")
+    if "*" in origin:
+        raise ValueError("Wildcard CORS origins are forbidden in production.")
+
+    try:
+        parsed = urlsplit(origin)
+    except ValueError as exc:
+        raise ValueError("CORS_ORIGINS contains a malformed origin in production.") from exc
+
+    if parsed.scheme.lower() != "https":
+        raise ValueError("All production CORS_ORIGINS entries must use HTTPS.")
+
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("CORS_ORIGINS entries must not include credentials.")
+
+    if parsed.path or parsed.query or parsed.fragment:
+        raise ValueError(
+            "CORS_ORIGINS entries must be pure origins without paths, query strings, or fragments."
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("CORS_ORIGINS contains an invalid port number.") from exc
+
+    hostname = parsed.hostname
+    if not hostname or _is_loopback_or_local_host(hostname):
+        raise ValueError("CORS_ORIGINS in production cannot reference localhost or loopback hosts.")
+
+    if port is not None:
+        return f"https://{hostname}:{port}"
+    return f"https://{hostname}"
+
+
 class Settings(BaseSettings):
     """Typed application settings sourced exclusively from environment variables."""
 
@@ -97,8 +196,9 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_echo: bool = False
 
-    # CORS configuration (comma-separated origins; wildcard rejected in production)
-    cors_origins: str = DEFAULT_DEV_CORS_ORIGINS
+    # Empty raw default ensures production fails safely if CORS_ORIGINS is omitted;
+    # non-production environments fall back to DEFAULT_DEV_CORS_ORIGINS automatically.
+    cors_origins: str = ""
 
     # API documentation toggle (disabled by default when ENVIRONMENT=production unless explicit)
     enable_docs: bool | None = None
@@ -126,15 +226,14 @@ class Settings(BaseSettings):
             raise ValueError("DEBUG must be disabled (false) in production.")
         if self.db_echo:
             raise ValueError("DB_ECHO must be disabled (false) in production.")
-        if self.database_url == DEFAULT_DEV_DATABASE_URL:
+        _validate_production_database_url(self.database_url)
+        raw_items = [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+        if not raw_items:
             raise ValueError(
-                "DATABASE_URL must be explicitly configured in production and cannot use "
-                "default local development credentials."
+                "CORS_ORIGINS must explicitly configure at least one HTTPS origin in production."
             )
-        if not self.parsed_cors_origins:
-            raise ValueError(
-                "CORS_ORIGINS must include at least one explicit non-wildcard origin in production."
-            )
+        for item in raw_items:
+            _validate_production_origin(item)
         return self
 
     @property
@@ -147,12 +246,11 @@ class Settings(BaseSettings):
 
     @property
     def parsed_cors_origins(self) -> list[str]:
-        origins = [
-            item.strip().rstrip("/") for item in self.cors_origins.split(",") if item.strip()
-        ]
+        raw = self.cors_origins.strip()
         if self.environment == "production":
-            origins = [origin for origin in origins if origin != "*"]
-        return origins
+            return [_validate_production_origin(item) for item in raw.split(",") if item.strip()]
+        effective = raw if raw else DEFAULT_DEV_CORS_ORIGINS
+        return [item.strip().rstrip("/") for item in effective.split(",") if item.strip()]
 
     @property
     def docs_enabled(self) -> bool:

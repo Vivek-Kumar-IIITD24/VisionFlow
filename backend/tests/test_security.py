@@ -111,13 +111,21 @@ async def test_authorization_token_is_never_logged(
 
 
 @pytest.mark.asyncio
-async def test_production_settings_strip_wildcard_cors_and_disable_docs() -> None:
+async def test_production_settings_reject_wildcard_cors_and_disable_docs() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(
+            environment="production",
+            database_url="postgresql+asyncpg://prod_user:strong_pass@db.internal:5432/visionflow",
+            cors_origins="*,https://visionflow.vercel.app",
+        )
+
     prod_settings = Settings(
         environment="production",
-        database_url="sqlite+aiosqlite:///:memory:",
-        cors_origins="*,https://visionflow.vercel.app",
+        database_url="postgresql+asyncpg://prod_user:strong_pass@db.internal:5432/visionflow",
+        cors_origins="https://visionflow.vercel.app",
     )
-    assert "*" not in prod_settings.parsed_cors_origins
     assert prod_settings.parsed_cors_origins == ["https://visionflow.vercel.app"]
     assert prod_settings.docs_enabled is False
 

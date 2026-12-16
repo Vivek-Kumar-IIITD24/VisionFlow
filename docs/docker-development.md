@@ -42,7 +42,8 @@ flowchart LR
 ```
 
 - **Frontend Startup Independence**: `frontend` intentionally has **no `depends_on` gate** on `backend` or `postgres`. Even if PostgreSQL is unavailable or the FastAPI container is still starting or unhealthy, the frontend starts immediately and runs all browser-side CV, YOLOX AI, tracking, counting, and CSV export in honest `Offline` / local-only mode.
-- **PostgreSQL Persistence**: Stored in named Docker volume `visionflow_pgdata`. Stopping containers (`docker compose down`) preserves database rows; run `docker compose down -v` only if you want to wipe local development data.
+- **PostgreSQL Persistence**: Stored in named Docker volume `visionflow_pgdata`. Stopping containers (`docker compose down`) preserves database rows; inspect volumes with `docker volume ls` or `docker compose exec postgres psql -U visionflow -d visionflow` and run `docker compose down -v` only when wiping local development data.
+- **Local-Only `.env.docker.example` Defaults**: `POSTGRES_USER`, `POSTGRES_PASSWORD=visionflow_local_dev`, `POSTGRES_DB`, `ENVIRONMENT=development`, `ENABLE_DOCS=true`, `CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000`, and `VITE_API_BASE_URL=http://localhost:8000` are strictly for local Docker Compose and are rejected or overridden in production.
 - **Non-Root Security**: Both `backend/Dockerfile` (`appuser`) and `Dockerfile.frontend` (`node`) run as unprivileged non-root users.
 - **Graceful Shutdown**: `backend/Dockerfile` starts Uvicorn via `exec`, forwarding `SIGTERM` cleanly so active requests and pooled DB connections close cleanly.
 
@@ -52,13 +53,13 @@ flowchart LR
 
 | Task | Command |
 | --- | --- |
-| Validate Compose config | `docker compose config` |
-| Start in background | `docker compose up --build -d` |
+| Validate Compose config | `cp .env.docker.example .env && docker compose config --quiet` |
+| Start in background | `docker compose up --build -d --wait` |
 | Tail backend logs | `docker compose logs -f backend` |
-| Run backend pytest inside container | `docker compose run --rm backend python -m pytest` *(with dev image)* |
+| Inspect DB volumes | `docker volume ls \| grep visionflow` |
 | Open PostgreSQL shell | `docker compose exec postgres psql -U visionflow -d visionflow` |
 | Stop stack (preserve DB) | `docker compose down` |
-| Stop stack & wipe local DB volume | `docker compose down -v` |
+| Stop stack & wipe local DB volume | `docker compose down -v --remove-orphans` |
 
 ### Troubleshooting
 - **Frontend shows `Offline`**: Confirm `http://localhost:8000/health/ready` returns `200 OK` and `CORS_ORIGINS` includes `http://localhost:3000`. Note that even when `backend` is stopped (`docker compose stop backend`), VisionFlow's CV, YOLOX AI, tracking, counting, and CSV export continue working seamlessly in local-only mode.

@@ -146,7 +146,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Prepare disposable local Compose environment file
-        run: cp .env.docker.example .env
+        run: |
+          test -f .env.docker.example
+          cp .env.docker.example .env
 
       - name: Validate Docker Compose configuration
         run: |
@@ -156,13 +158,25 @@ jobs:
       - name: Build and start full Docker Compose stack
         run: |
           docker compose up --build -d --wait
-          docker compose ps
+          docker compose ps -a
 
-      - name: Verify service health and one-shot migration status
+      - name: Verify service health and one-shot migration exit code
         run: |
           docker compose exec -T postgres pg_isready -U visionflow -d visionflow
-          MIGRATE_STATE="$(docker compose ps -a --format json migrate)"
-          echo "$MIGRATE_STATE"
+          MIGRATE_CID="$(docker compose ps -aq migrate)"
+          test -n "$MIGRATE_CID"
+          MIGRATE_RUNNING="$(docker inspect -f '{{.State.Running}}' "$MIGRATE_CID")"
+          MIGRATE_EXIT="$(docker inspect -f '{{.State.ExitCode}}' "$MIGRATE_CID")"
+          echo "migrate container=$MIGRATE_CID running=$MIGRATE_RUNNING exit_code=$MIGRATE_EXIT"
+          test "$MIGRATE_RUNNING" = "false"
+          test "$MIGRATE_EXIT" = "0"
+          for svc in postgres backend frontend; do
+            CID="$(docker compose ps -q "$svc")"
+            test -n "$CID"
+            HEALTH="$(docker inspect -f '{{.State.Health.Status}}' "$CID")"
+            echo "$svc health=$HEALTH"
+            test "$HEALTH" = "healthy"
+          done
           curl -fsS http://127.0.0.1:8000/health/live
           curl -fsS http://127.0.0.1:8000/health/ready
           curl -fsS http://127.0.0.1:3000/ >/dev/null
@@ -170,14 +184,53 @@ jobs:
       - name: Run full-stack lifecycle, CORS, idempotency, concurrency & boundary smoke tests
         run: python3 scripts/fullstack_smoke_test.py
 
-      - name: Verify PostgreSQL migration state and deletion tombstones directly
+      - name: Verify PostgreSQL migration state, cleanup, and deletion tombstones with failing assertions
         run: |
           docker compose exec -T postgres psql -U visionflow -d visionflow -v ON_ERROR_STOP=1 -c "
-            SELECT version_num FROM alembic_version;
-            SELECT COUNT(*) AS active_sessions FROM analysis_sessions;
-            SELECT COUNT(*) AS remaining_events FROM vehicle_events;
-            SELECT COUNT(*) AS remaining_comparisons FROM comparison_runs;
-            SELECT status, COUNT(*) FROM session_creation_keys GROUP BY status ORDER BY status;
+            DO \$\$
+            DECLARE
+              v_rev text;
+              v_sessions int;
+              v_events int;
+              v_comps int;
+              v_deleted_keys int;
+              v_active_or_linked_keys int;
+            BEGIN
+              SELECT version_num INTO v_rev FROM alembic_version LIMIT 1;
+              IF v_rev IS DISTINCT FROM '20261215_0002' THEN
+                RAISE EXCEPTION 'Expected alembic_version 20261215_0002, got %', v_rev;
+              END IF;
+
+              SELECT COUNT(*) INTO v_sessions FROM analysis_sessions;
+              IF v_sessions <> 0 THEN
+                RAISE EXCEPTION 'Expected 0 remaining analysis_sessions after smoke cleanup, got %', v_sessions;
+              END IF;
+
+              SELECT COUNT(*) INTO v_events FROM vehicle_events;
+              IF v_events <> 0 THEN
+                RAISE EXCEPTION 'Expected 0 remaining vehicle_events after cascade delete, got %', v_events;
+              END IF;
+
+              SELECT COUNT(*) INTO v_comps FROM comparison_runs;
+              IF v_comps <> 0 THEN
+                RAISE EXCEPTION 'Expected 0 remaining comparison_runs after cascade delete, got %', v_comps;
+              END IF;
+
+              SELECT COUNT(*) INTO v_deleted_keys
+              FROM session_creation_keys
+              WHERE status = 'deleted' AND session_id IS NULL;
+              IF v_deleted_keys < 2 THEN
+                RAISE EXCEPTION 'Expected >= 2 deleted tombstones with NULL session_id, got %', v_deleted_keys;
+              END IF;
+
+              SELECT COUNT(*) INTO v_active_or_linked_keys
+              FROM session_creation_keys
+              WHERE status <> 'deleted' OR session_id IS NOT NULL;
+              IF v_active_or_linked_keys <> 0 THEN
+                RAISE EXCEPTION 'Unexpected active or linked session_creation_keys rows: %', v_active_or_linked_keys;
+              END IF;
+            END
+            \$\$;
           "
 
       - name: Collect container logs on failure
@@ -187,3 +240,4 @@ jobs:
       - name: Tear down disposable Compose stack and remove volumes
         if: always()
         run: docker compose down -v --remove-orphans
+

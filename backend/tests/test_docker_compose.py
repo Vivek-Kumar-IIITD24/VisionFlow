@@ -78,3 +78,33 @@ def test_vercel_and_render_deployment_manifests_match_architecture() -> None:
     assert 'value: "false"' in render_text
     assert "value: production" in render_text
     assert "key: CORS_ORIGINS" in render_text
+
+
+def test_docker_env_example_exists_and_matches_compose_variables() -> None:
+    """Ensures .env.docker.example is present at repo root and covers all Compose variables."""
+    env_example_path = REPO_ROOT / ".env.docker.example"
+    assert env_example_path.is_file(), ".env.docker.example must exist at repository root"
+    env_text = env_example_path.read_text(encoding="utf-8")
+
+    defined_keys = {
+        line.split("=", 1)[0].strip()
+        for line in env_text.splitlines()
+        if line.strip() and not line.strip().startswith("#") and "=" in line
+    }
+    expected_compose_keys = {
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_DB",
+        "ENVIRONMENT",
+        "LOG_LEVEL",
+        "CORS_ORIGINS",
+        "ENABLE_DOCS",
+        "SESSION_TOKEN_PEPPER",
+        "VITE_API_BASE_URL",
+    }
+    missing = expected_compose_keys - defined_keys
+    assert not missing, f".env.docker.example missing Compose keys: {sorted(missing)}"
+
+    gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "!.env.docker.example" in gitignore_text
+    assert ".env\n" in gitignore_text or ".env\r\n" in gitignore_text
