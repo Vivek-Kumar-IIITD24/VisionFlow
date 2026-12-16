@@ -49,6 +49,7 @@ def test_frontend_service_does_not_depend_on_backend_or_postgres_health() -> Non
     assert frontend_block, "frontend service must be defined in docker-compose.yml"
     assert "depends_on:" not in frontend_block
     assert "service_healthy" not in frontend_block
+    assert "healthcheck:" in frontend_block
 
     backend_block = _extract_service_block(content, "backend")
     assert backend_block, "backend service must be defined in docker-compose.yml"
@@ -57,3 +58,23 @@ def test_frontend_service_does_not_depend_on_backend_or_postgres_health() -> Non
     assert "service_healthy" in backend_block
     assert "migrate:" in backend_block
     assert "service_completed_successfully" in backend_block
+
+
+def test_vercel_and_render_deployment_manifests_match_architecture() -> None:
+    """Verifies Vercel SPA config and Render blueprint match production deployment design."""
+    import json
+
+    vercel_data = json.loads((REPO_ROOT / "vercel.json").read_text(encoding="utf-8"))
+    assert vercel_data["framework"] == "vite"
+    assert vercel_data["buildCommand"] == "npm run build"
+    assert vercel_data["outputDirectory"] == "dist"
+    rewrites = vercel_data["rewrites"]
+    assert any("ort-wasm" in rule["source"] for rule in rewrites)
+
+    render_text = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "dockerfilePath: ./backend/Dockerfile" in render_text
+    assert "healthCheckPath: /health/ready" in render_text
+    assert "preDeployCommand: alembic upgrade head" in render_text
+    assert 'value: "false"' in render_text
+    assert "value: production" in render_text
+    assert "key: CORS_ORIGINS" in render_text

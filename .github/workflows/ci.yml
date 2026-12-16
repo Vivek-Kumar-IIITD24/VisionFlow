@@ -135,3 +135,55 @@ jobs:
           PYTHONPATH: .
           TEST_DATABASE_URL: postgresql+asyncpg://visionflow_test:visionflow_test_password@127.0.0.1:5432/visionflow_test
         run: pytest -v tests
+
+  compose-integration:
+    name: Full-Stack Docker Compose Runtime & Smoke Tests
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: visionflow-ci-smoke
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare disposable local Compose environment file
+        run: cp .env.docker.example .env
+
+      - name: Validate Docker Compose configuration
+        run: |
+          docker compose config --quiet
+          docker compose config >/dev/null
+
+      - name: Build and start full Docker Compose stack
+        run: |
+          docker compose up --build -d --wait
+          docker compose ps
+
+      - name: Verify service health and one-shot migration status
+        run: |
+          docker compose exec -T postgres pg_isready -U visionflow -d visionflow
+          MIGRATE_STATE="$(docker compose ps -a --format json migrate)"
+          echo "$MIGRATE_STATE"
+          curl -fsS http://127.0.0.1:8000/health/live
+          curl -fsS http://127.0.0.1:8000/health/ready
+          curl -fsS http://127.0.0.1:3000/ >/dev/null
+
+      - name: Run full-stack lifecycle, CORS, idempotency, concurrency & boundary smoke tests
+        run: python3 scripts/fullstack_smoke_test.py
+
+      - name: Verify PostgreSQL migration state and deletion tombstones directly
+        run: |
+          docker compose exec -T postgres psql -U visionflow -d visionflow -v ON_ERROR_STOP=1 -c "
+            SELECT version_num FROM alembic_version;
+            SELECT COUNT(*) AS active_sessions FROM analysis_sessions;
+            SELECT COUNT(*) AS remaining_events FROM vehicle_events;
+            SELECT COUNT(*) AS remaining_comparisons FROM comparison_runs;
+            SELECT status, COUNT(*) FROM session_creation_keys GROUP BY status ORDER BY status;
+          "
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Tear down disposable Compose stack and remove volumes
+        if: always()
+        run: docker compose down -v --remove-orphans

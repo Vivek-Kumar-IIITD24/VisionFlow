@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -108,8 +109,17 @@ class MaxBodySizeMiddleware:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
     """Handles graceful application startup and database connection cleanup."""
+    settings: Settings = getattr(app_instance.state, "settings", None) or get_settings()
+    logging.getLogger("visionflow.startup").info(
+        "VisionFlow API started",
+        extra={
+            "environment": settings.environment,
+            "docs_enabled": settings.docs_enabled,
+            "cors_origins_count": len(settings.parsed_cors_origins),
+        },
+    )
     yield
     await db_manager.dispose()
 
@@ -132,6 +142,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.state.settings = settings
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings_override
 

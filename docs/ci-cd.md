@@ -20,6 +20,8 @@ flowchart LR
     BE1 --> BE2["ruff check . & ruff format --check ."]
     BE2 --> BE3["alembic upgrade/downgrade/upgrade\n(PostgreSQL 16)"]
     BE3 --> BE4["pytest -v tests\n(against PostgreSQL 16)"]
+
+    Trigger --> DC["Job: compose-integration\nFull Docker Compose + smoke tests"]
 ```
 
 ---

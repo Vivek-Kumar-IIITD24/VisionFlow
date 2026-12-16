@@ -135,6 +135,7 @@ PYTHONPATH=. pytest -v tests
 - [REST API Reference (`/api/v1`)](docs/api-reference.md)
 - [Database Design & Alembic Migrations](docs/database-design.md)
 - [Docker Local Development](docs/docker-development.md)
+- [Production Deployment & Runtime Validation Guide](docs/production-deployment.md)
 - [Production Deployment Guide (Vercel + Render + PostgreSQL)](docs/deployment-guide.md)
 - [GitHub Actions CI/CD](docs/ci-cd.md)
 - [YOLOX Browser Integration](docs/yolox-integration.md)

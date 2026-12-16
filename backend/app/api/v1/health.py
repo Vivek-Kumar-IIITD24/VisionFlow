@@ -1,4 +1,4 @@
-"""Lightweight liveness and database readiness health endpoints."""
+"""Lightweight liveness and database/migration readiness health endpoints."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ async def health_ready(
     db: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:
-    """Verifies that the backend can execute a lightweight query against PostgreSQL."""
+    """Verifies database connectivity and applied Alembic migrations without leaking secrets."""
     try:
         res = await db.execute(text("SELECT 1"))
         if res.scalar() != 1:
@@ -42,6 +42,19 @@ async def health_ready(
         return {
             "status": "not_ready",
             "database": "unavailable",
+            "service": settings.app_name,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+
+    try:
+        mig_res = await db.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
+        if not mig_res.scalar_one_or_none():
+            raise RuntimeError("Database migrations have not been applied.")
+    except (SQLAlchemyError, OSError, RuntimeError):
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {
+            "status": "not_ready",
+            "database": "migrations_pending",
             "service": settings.app_name,
             "timestamp": datetime.now(UTC).isoformat(),
         }
