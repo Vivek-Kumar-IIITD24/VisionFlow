@@ -52,7 +52,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 Authorization: Bearer <client-generated-256-bit-url-safe-token>
 Content-Type: application/json
 ```
-*(Every new session creation request **must** supply both a valid UUID `Idempotency-Key` and an independent URL-safe `Authorization: Bearer` token with at least 256 bits / 32 URL-safe characters of cryptographic entropy. Headerless creation requests without `Idempotency-Key` are rejected with HTTP `400 MISSING_IDEMPOTENCY_KEY`; requests missing `Authorization` are rejected with HTTP `401 UNAUTHORIZED`.)*
+*(Every new session creation request **must** supply both a valid UUID `Idempotency-Key` and an independent URL-safe `Authorization: Bearer` token of 43–256 URL-safe characters representing at least 256 bits of cryptographic entropy. Headerless creation requests without `Idempotency-Key` are rejected with HTTP `400 MISSING_IDEMPOTENCY_KEY`; requests missing `Authorization` are rejected with HTTP `401 UNAUTHORIZED`.)*
 
 **Request Body**:
 ```json
@@ -80,7 +80,7 @@ Content-Type: application/json
 }
 ```
 - **`400 Bad Request`**: Missing `Idempotency-Key` (`MISSING_IDEMPOTENCY_KEY`) or malformed UUID `Idempotency-Key` (`INVALID_IDEMPOTENCY_KEY`).
-- **`401 Unauthorized`**: Missing/malformed `Authorization: Bearer` header, token shorter than 32 URL-safe chars, or token derived from `Idempotency-Key`.
+- **`401 Unauthorized`**: Missing/malformed `Authorization: Bearer` header, token outside 43–256 URL-safe chars, or token derived from `Idempotency-Key`.
 - **`403 Forbidden`**: `Idempotency-Key` already exists with a different Bearer token (verified in constant time before payload/tombstone checks; leaks no session ID or token hash).
 - **`409 Conflict` (`IDEMPOTENCY_CONFLICT`)**: `Idempotency-Key` and Bearer token match an active session, but the creation payload fingerprint differs.
 - **`410 Gone` (`SESSION_DELETED`)**: `Idempotency-Key` matches a deleted session tombstone; the session will never be recreated.

@@ -30,6 +30,7 @@ flowchart LR
 - **Unit Tests (`npm run test`)**: Runs all **23** Phase 1/Phase 2 computer vision and YOLOX tests (`src/core/pipeline.test.ts`) plus frontend synchronization tests (`src/services/sessionSyncManager.test.ts`) using `tsx --test`.
 - **Type-Check (`npm run typecheck` / `npm run lint`)**: Executes strict TypeScript checking (`tsc --noEmit`). Note accurately that `npm run lint` currently executes TypeScript strict checking (`tsc --noEmit`), not ESLint.
 - **Production Build (`npm run build`)**: Compiles the Vite production bundle and verifies `/ort-wasm/` ONNX Runtime Web binaries are copied into `dist/ort-wasm/`.
+- **Docker Build Integrity (`docker-frontend`)**: Runs `docker build -f Dockerfile.frontend -t visionflow-frontend:test .` from a clean Git checkout, verifies `/app/public/.gitkeep` is present without prompt files, and confirms builds fail cleanly if `public/` is absent.
 
 ---
 

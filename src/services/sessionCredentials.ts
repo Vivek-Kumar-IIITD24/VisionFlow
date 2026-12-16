@@ -12,7 +12,7 @@
 export type RandomBytesProvider = (byteLength: number) => Uint8Array;
 
 const SESSION_TOKEN_BYTE_LENGTH = 32;
-const URL_SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+const URL_SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,256}$/;
 
 function defaultRandomBytesProvider(byteLength: number): Uint8Array {
   if (

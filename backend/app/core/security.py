@@ -22,7 +22,7 @@ from app.database.models.analysis_session import AnalysisSession
 from app.database.session import get_db_session
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_URL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
+_URL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43,256}$")
 
 
 def hash_session_token(raw_token: str, pepper: str = "") -> str:
@@ -90,7 +90,7 @@ def validate_client_session_token(
     token = extract_bearer_token(authorization)
     if not _URL_SAFE_TOKEN_RE.match(token):
         raise UnauthorizedError(
-            "Client session access token must be at least 32 URL-safe characters."
+            "Client session access token must be between 43 and 256 URL-safe characters."
         )
     normalized_key = str(idempotency_key).lower()
     if token.lower() == normalized_key or token.lower() == idempotency_key.hex.lower():

@@ -1320,6 +1320,19 @@ test('Test J (Frontend): 256-bit CSPRNG token generator, permanent 409/410 non-r
   assert.equal(isValidSessionBearerToken(t1), true);
   assert.equal(isValidSessionBearerToken(t2), true);
 
+  // Token length & character boundary alignment (43..256 URL-safe chars for 256-bit tokens)
+  assert.equal(isValidSessionBearerToken('A'.repeat(43)), true);
+  assert.equal(
+    isValidSessionBearerToken('AbCdEf0123456789_-AbCdEf0123456789_-AbCdEf0'),
+    true,
+  );
+  assert.equal(isValidSessionBearerToken('A'.repeat(42)), false);
+  assert.equal(isValidSessionBearerToken(`${'A'.repeat(42)}=`), false);
+  assert.equal(isValidSessionBearerToken(`${'A'.repeat(42)}+`), false);
+  assert.equal(isValidSessionBearerToken(`${'A'.repeat(42)}/`), false);
+  assert.equal(isValidSessionBearerToken(`${'A'.repeat(42)} `), false);
+  assert.equal(isValidSessionBearerToken('A'.repeat(257)), false);
+
   // Deterministic DI seam works without altering production randomness
   const deterministic = generateSessionBearerToken((len) => {
     const buf = new Uint8Array(len);
@@ -1384,10 +1397,13 @@ test('Test J (Frontend): 256-bit CSPRNG token generator, permanent 409/410 non-r
   manager.dispose();
 });
 
-test('G1: production public assets contain no accidental engineering prompt files', () => {
+test('G1: production public assets keep .gitkeep placeholder and contain no accidental prompt files', () => {
   const repoRoot = path.resolve(process.cwd());
   const publicDir = path.join(repoRoot, 'public');
+  const gitkeepFile = path.join(publicDir, '.gitkeep');
   const promptDir = path.join(publicDir, 'assets', 'aistudio');
+  assert.equal(fs.existsSync(publicDir), true);
+  assert.equal(fs.existsSync(gitkeepFile), true);
   assert.equal(fs.existsSync(promptDir), false);
 
   const collectedFiles: string[] = [];

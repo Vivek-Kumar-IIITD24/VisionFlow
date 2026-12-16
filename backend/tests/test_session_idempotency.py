@@ -648,13 +648,39 @@ async def test_j_token_security_validation_no_raw_storage_no_logs(
     )
     assert derived_tok.status_code == 401
 
-    # 5. Short weak token (< 32 chars) -> 401
+    # 5. Short weak token (< 43 chars, e.g., 42-char boundary) -> 401
     short_tok = await api_client.post(
         "/api/v1/sessions",
         json=payload,
-        headers=_make_headers(valid_key, "too_short_token_123456"),
+        headers=_make_headers(valid_key, "A" * 42),
     )
     assert short_tok.status_code == 401
+
+    # 5b. Invalid characters in a 43-char token (=, +, /, space) -> 401
+    for invalid_token in (
+        f"{'A' * 42}=",
+        f"{'A' * 42}+",
+        f"{'A' * 42}/",
+        f"{'A' * 42} ",
+    ):
+        invalid_char_res = await api_client.post(
+            "/api/v1/sessions",
+            json=payload,
+            headers=_make_headers(valid_key, invalid_token),
+        )
+        assert invalid_char_res.status_code == 401
+
+    # 5c. Exact 43-char URL-safe boundary token -> 201 Created
+    boundary_key = str(uuid.uuid4())
+    boundary_token = "AbCdEf0123456789_-AbCdEf0123456789_-AbCdEf0"
+    assert len(boundary_token) == 43
+    boundary_res = await api_client.post(
+        "/api/v1/sessions",
+        json=payload,
+        headers=_make_headers(boundary_key, boundary_token),
+    )
+    assert boundary_res.status_code == 201
+    assert boundary_res.json()["access_token"] == boundary_token
 
     # 6. Valid idempotent create stores only salted/peppered hash (never raw token)
     ok_res = await api_client.post(

@@ -42,6 +42,43 @@ jobs:
           VITE_API_BASE_URL: ""
         run: npm run build
 
+  docker-frontend:
+    name: Frontend Docker Image Build Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build frontend Docker image from clean checkout
+        run: docker build -f Dockerfile.frontend -t visionflow-frontend:test .
+
+      - name: Verify public/.gitkeep and absence of accidental prompt files in image
+        run: |
+          docker run --rm --entrypoint sh visionflow-frontend:test -c '
+            set -eu
+            test -f /app/public/.gitkeep
+            if find /app/public -iname "*paste_*" -o -iname "*aistudio*" | grep -q .; then
+              echo "ERROR: Accidental prompt files found inside Docker image /app/public"
+              exit 1
+            fi
+          '
+
+      - name: Verify Docker build fails if required public directory is missing
+        run: |
+          TMP_CTX="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CTX"' EXIT
+          cp Dockerfile.frontend package.json package-lock.json index.html tsconfig.json vite.config.ts "$TMP_CTX/"
+          cp -r src "$TMP_CTX/src"
+          if docker build -f "$TMP_CTX/Dockerfile.frontend" -t visionflow-frontend:missing-public-check "$TMP_CTX"; then
+            echo "ERROR: Docker build succeeded even though public/ was missing"
+            exit 1
+          fi
+          echo "Verified: Dockerfile.frontend build fails cleanly when public/ is missing."
+
+      - name: Remove temporary test image
+        if: always()
+        run: docker rmi -f visionflow-frontend:test visionflow-frontend:missing-public-check || true
+
   backend:
     name: Backend Lint, Format, Migrations & PostgreSQL Tests
     runs-on: ubuntu-latest
