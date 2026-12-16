@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import secrets
 import uuid
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from app.core.config import Settings
 from app.database.models.analysis_session import AnalysisSession
+from app.database.session import DatabaseManager, get_db_session
+from app.main import create_app
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -101,7 +107,54 @@ def test_alembic_upgrade_downgrade_and_reupgrade_verify_schema(tmp_path: Path) -
 
         engine.dispose()
 
-        # Verify downgrade to Phase 3 preserves analysis_sessions cleanly
+        # Verify full idempotent create -> replay -> delete -> tombstone replay on migrated schema
+        async def _verify_migrated_runtime() -> None:
+            async_url = f"sqlite+aiosqlite:///{db_file}"
+            mig_settings = Settings(database_url=async_url, auto_create_schema=False)
+            db_mgr = DatabaseManager(mig_settings)
+            app = create_app(settings_override=mig_settings)
+
+            async def _override_db() -> object:
+                async with db_mgr.session_factory() as session:
+                    yield session
+
+            app.dependency_overrides[get_db_session] = _override_db
+            key = str(uuid.uuid4())
+            token = secrets.token_urlsafe(32)
+            payload = {
+                "source_type": "upload",
+                "source_label": "migrated_check.mp4",
+                "detector_method": "classical",
+                "video_width": 1280,
+                "video_height": 720,
+                "settings_json": {"lineRatio": 0.6},
+            }
+            headers = {"Idempotency-Key": key, "Authorization": f"Bearer {token}"}
+            try:
+                transport = ASGITransport(app=app)
+                async with AsyncClient(transport=transport, base_url="http://testserver") as c:
+                    r1 = await c.post("/api/v1/sessions", json=payload, headers=headers)
+                    assert r1.status_code == 201
+                    sid = r1.json()["session"]["id"]
+
+                    r2 = await c.post("/api/v1/sessions", json=payload, headers=headers)
+                    assert r2.status_code == 200
+                    assert r2.json()["session"]["id"] == sid
+
+                    d1 = await c.delete(
+                        f"/api/v1/sessions/{sid}",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    assert d1.status_code == 204
+
+                    r3 = await c.post("/api/v1/sessions", json=payload, headers=headers)
+                    assert r3.status_code == 410
+            finally:
+                await db_mgr.dispose()
+
+        asyncio.run(_verify_migrated_runtime())
+
+        # Verify downgrade to Phase 3 preserves historical analysis_sessions cleanly
         command.downgrade(cfg, "20261215_0001")
         engine_after_step_down = create_engine(sync_url)
         tables_after_step_down = set(inspect(engine_after_step_down).get_table_names())
