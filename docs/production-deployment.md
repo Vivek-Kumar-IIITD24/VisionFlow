@@ -1,8 +1,10 @@
-# VisionFlow 2.0 — Production Deployment & Runtime Validation Guide
+# VisionFlow 2.0 — Free-Tier Demo Deployment & Runtime Validation Guide
 
-This guide covers everything needed to validate VisionFlow 2.0 locally as a connected full-stack system with Docker Compose and prepare controlled deployments to **Vercel** (frontend), **Render** (FastAPI Docker service), and **Managed PostgreSQL** (Render).
+This guide covers local Docker Compose validation and a zero-cost personal/demo deployment using **Vercel Hobby** (frontend), **Render Free** (FastAPI Docker service), and **Neon Free** (managed PostgreSQL).
 
 ---
+
+> **Zero-cost hosting target:** This guide targets a personal portfolio/demo, not a production service with an uptime guarantee. Use only Vercel Hobby, Render Free, and Neon Free. Do not start paid trials, select paid compute plans, or add paid services. Render Free can spin down after 15 minutes without inbound traffic and typically takes about one minute to wake. It may restart, and its filesystem is ephemeral. Render grants 750 free instance-hours per workspace per calendar month, shared across free web services. Neon Free can suspend database compute when its monthly compute or network-transfer allowance is exhausted. Keep the Render account without a payment method if you require a hard zero-cost ceiling; certain over-limit usage is suspended rather than billed when no payment method is attached.
 
 ## 1. Architecture Overview
 
@@ -28,7 +30,7 @@ VisionFlow keeps **100% of video decoding, Classical Computer Vision, YOLOX-Tiny
           (postgres:16-alpine, :5432)
 ```
 
-### Production Deployment Architecture (Vercel + Render)
+### Free-Tier Demo Deployment Architecture (Vercel + Render + Neon)
 
 ```text
                  USER / BROWSER
@@ -44,11 +46,11 @@ VisionFlow keeps **100% of video decoding, Classical Computer Vision, YOLOX-Tiny
                         v
                   RENDER BACKEND
               FastAPI Docker Service
-            (alembic preDeployCommand)
+                  (Free plan)
                         |
                         v
-                 MANAGED POSTGRESQL
-                   Render Database
+                  NEON POSTGRESQL
+                   (Singapore)
 ```
 
 ---
@@ -79,7 +81,7 @@ VisionFlow keeps **100% of video decoding, Classical Computer Vision, YOLOX-Tiny
 | `ENVIRONMENT` | Backend (`Settings`) | Controls production guardrails (`development`, `test`, `staging`, `production`) | Yes in prod | `development` | Must be `production` | No |
 | `DEBUG` | Backend (`Settings`) | Debug toggle (rejected if `true` in production) | Optional (`false`) | `false` | Must be `false` | No |
 | `LOG_LEVEL` | Backend (`Settings`) | JSON stdout logger level | Optional (`INFO`) | `INFO` | `INFO` or `WARNING` | No |
-| `DATABASE_URL` | Backend + Alembic | PostgreSQL connection URL (`postgres://`, `postgresql://`, or `postgresql+asyncpg://`; `?sslmode=` normalized automatically) | **Yes** | `postgresql+asyncpg://visionflow:visionflow_local_dev@postgres:5432/visionflow` | Render Managed PostgreSQL connection string (internal private URL in Render) | **Yes** |
+| `DATABASE_URL` | Backend + Alembic | PostgreSQL connection URL (`postgres://`, `postgresql://`, or `postgresql+asyncpg://`; `?sslmode=` normalized automatically) | **Yes** | `postgresql+asyncpg://visionflow:visionflow_local_dev@postgres:5432/visionflow` | Neon direct PostgreSQL connection string, stored as a secret in Render | **Yes** |
 | `DB_POOL_SIZE` | Backend (`DatabaseManager`) | SQLAlchemy async pool size (`1..50`) | Optional (`5`) | `5` | `5`–`15` depending on DB plan | No |
 | `DB_MAX_OVERFLOW` | Backend (`DatabaseManager`) | Max burst connections (`0..100`) | Optional (`10`) | `10` | `10` | No |
 | `DB_ECHO` | Backend (`DatabaseManager`) | SQL query logging (rejected if `true` in production) | Optional (`false`) | `false` | Must be `false` | No |
@@ -156,6 +158,10 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 
 ## 7. Vercel Frontend Deployment
 
+**Provisioning order:** Obtain the Vercel HTTPS origin first, create the Neon project using Section 9, and then return to Section 8 to create the Render Blueprint. Have the Neon connection string and exact Vercel origin ready. Render prompts for `DATABASE_URL` and `CORS_ORIGINS` during initial Blueprint creation because both use `sync: false`. When updating an existing service, set or update these values manually in the Render Dashboard if needed.
+
+**Free-plan restriction:** Vercel Hobby is for personal, non-commercial projects. Use it only for this student portfolio/demo, not for commercial use. Included usage limits apply; when a limit is reached, affected features may remain unavailable until their reset window.
+
 1. Sign in to [Vercel](https://vercel.com) and choose **Add New -> Project**, connecting your GitHub repository.
 2. Select the repository root (`.`) as the project root directory.
 3. Confirm the build settings (auto-configured via `vercel.json`):
@@ -163,11 +169,10 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
    - **Package Manager**: `npm` (`package-lock.json`)
    - **Build Command**: `npm run build`
    - **Output Directory**: `dist`
-4. Under **Project Settings -> Environment Variables**, add `VITE_API_BASE_URL` = `https://YOUR-RENDER-BACKEND.onrender.com` for Preview and Production.
-5. Deploy a **Preview** build and verify in browser DevTools:
-   - Static `/assets/*` and `/ort-wasm/*.wasm` load cleanly (`200 OK`).
-   - TopBar backend indicator reads **`Connected`** (never `localhost:8000`).
-6. Configure Render `CORS_ORIGINS` with the exact Vercel domain (Section 10), then **Promote to Production** (or push to `main`).
+4. Leave `VITE_API_BASE_URL` unset for the initial deployment. This variable is optional, and an empty value puts the frontend into its documented offline-only mode.
+5. Deploy the initial build to obtain the Vercel project's stable HTTPS domain (for example, `https://visionflow.vercel.app`). Verify static `/assets/*` and `/ort-wasm/*.wasm` files load with `200 OK`. The backend indicator is expected to remain disconnected at this stage.
+6. Create the Neon project in Singapore (Section 9), then create the Render Blueprint (Section 8). During initial Render Blueprint setup, provide `DATABASE_URL` from Neon and set `CORS_ORIGINS` to the exact Vercel HTTPS origin. Do not use a wildcard.
+7. Once the Render backend is healthy, set `VITE_API_BASE_URL` in Vercel Preview and Production to `https://YOUR-RENDER-BACKEND.onrender.com`, then redeploy. Verify the TopBar backend indicator reads **`Connected`** and repeat the static-asset checks. Promote the verified build to Production if you deployed a Preview.
 
 ---
 
@@ -178,19 +183,26 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 3. Verify settings:
    - `ENVIRONMENT=production`, `DEBUG=false`, `ENABLE_DOCS=false`, `LOG_LEVEL=INFO`
    - `SESSION_TOKEN_PEPPER` auto-generated (`generateValue: true`); **must be >= 32 non-whitespace characters** when `ENVIRONMENT=production`. Warning: rotating `SESSION_TOKEN_PEPPER` changes HMAC-SHA256 token digests and invalidates active anonymous session tokens (`403 Forbidden`).
-   - `TRUST_CF_CONNECTING_IP=true` is declared in the Render Blueprint for public Render ingress. Render routes public web-service traffic through Cloudflare, which supplies `CF-Connecting-IP`. Requests over Render's private network bypass Cloudflare; do not enable this setting if untrusted private-network callers can reach this service. The limiter is **single-instance in-memory** (counters reset on restart and are not shared across replicas; add edge or Redis-backed limiting before scaling).
-   - `preDeployCommand: alembic upgrade head`
+   - `TRUST_CF_CONNECTING_IP=true` is declared in the Render Blueprint for public Render ingress. Render routes public web-service traffic through Cloudflare, which supplies `CF-Connecting-IP`. Do not enable this setting if untrusted private-network callers can reach this service.
+   - `dockerCommand` runs `alembic upgrade head` before launching Uvicorn. This is intentional: Render Free does not support `preDeployCommand`. Migrations therefore run at each container start; Uvicorn starts only when migrations succeed.
+   - `DATABASE_URL` is supplied separately from Neon. The Blueprint marks it `sync: false`, so enter the Neon connection string securely during service setup or in the Render Dashboard.
+   - The service uses one free instance and an in-memory rate limiter. Counters reset on process restart and are not shared across replicas.
+   - Render Free spins down after 15 minutes without inbound traffic and typically takes about one minute to wake. It may restart at any time and has an ephemeral filesystem; do not store persistent application data locally.
+   - Render may suspend a Free service that initiates unusually high public-internet traffic. External database requests are one example, so keep demo API and database traffic modest.
    - `healthCheckPath: /health/ready`
    - Start command binds `0.0.0.0:$PORT` via `exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers`.
 
 ---
 
-## 9. Render Managed PostgreSQL Setup
+## 9. Neon Free PostgreSQL Setup
 
-1. In the Blueprint (`render.yaml`), `visionflow-postgres` provisions PostgreSQL 16 and injects `DATABASE_URL` into `visionflow-api` via `fromDatabase` (Render internal private network).
-2. In `ENVIRONMENT=production`, `DATABASE_URL` **must** point to managed PostgreSQL: startup validation rejects SQLite, `localhost`/`127.0.0.1`/`::1` loopback hosts, and local development credentials (`visionflow:visionflow`, `visionflow:visionflow_local_dev`, `postgres:postgres`) without logging or exposing DSNs.
-3. Review plan tier explicitly (`free` expires after its evaluation window; select a persistent paid tier for production).
-4. `normalize_async_database_url()` automatically converts `postgres://` / `postgresql://` and `?sslmode=require` to `postgresql+asyncpg://...?ssl=require` for FastAPI, and `normalize_sync_database_url()` converts `postgresql+asyncpg://` and `?ssl=` back to `postgresql+psycopg2://` + `sslmode=` for Alembic.
+1. Create a free project in [Neon](https://neon.com/). Select **AWS Asia Pacific 1 (Singapore)** (`ap-southeast-1`) when creating it. A Neon project's region cannot be changed later, so choose Singapore before confirming creation.
+2. Keep the default PostgreSQL database and role created by Neon, or note the database and role names you choose. VisionFlow's Alembic migrations create the application tables; do not manually create them.
+3. Open Neon's **Connect** dialog, select the intended project, branch, database, and role, and copy the **direct (non-pooled) PostgreSQL connection string**. Use the SSL-enabled connection string provided by Neon. Do not paste the password into Git, source code, screenshots, or public messages.
+4. In Render, open `visionflow-api` -> **Environment** and set `DATABASE_URL` to the Neon connection string. Treat it as a secret. Never commit it to `render.yaml`, `.env.example`, or any `VITE_*` variable.
+5. The application normalizes the PostgreSQL URL for both `asyncpg` (FastAPI) and `psycopg2` (Alembic). The `?sslmode=require` option is translated for each driver.
+
+**Neon Free limits:** The Free plan includes 100 CU-hours per project per month, 1 GB of PostgreSQL storage per project, and 5 GB of public network transfer per project per month. Compute scales to zero after 5 minutes of inactivity and resumes on the next connection. If CU-hours or public network transfer are exhausted, compute is suspended until the next monthly period or a plan change. Reaching the storage cap blocks writes that would increase storage. These limits do not delete existing data. Monitor usage in the Neon Console and take periodic database exports while the database is available.
 
 ---
 
@@ -207,9 +219,11 @@ This verifies frontend HTTP & `/ort-wasm/` asset delivery, `/health/live`, `/hea
 
 ## 11. Migration Procedure
 
-- Migrations run via **`preDeployCommand: alembic upgrade head`** in `render.yaml` **once per deployment before live traffic shifts**, preventing multi-replica startup races.
-- Never run `alembic downgrade` destructively or recreate a production database.
-- Always back up Managed PostgreSQL before applying new migrations, and test `upgrade head` -> `downgrade` -> `upgrade head` on a disposable PostgreSQL 16 instance first.
+- Render Free does not support `preDeployCommand`. The Blueprint's `dockerCommand` runs `alembic upgrade head` before Uvicorn starts. If the migration command fails, the `&&` prevents the API process from starting.
+- Migrations run at every container start, including after a free-service spin-down or restart. `alembic upgrade head` checks the current revision and applies only migrations that have not yet run.
+- Keep migrations backward-compatible with the application version being deployed. Do not rely on multiple application replicas: Render Free supports a single instance.
+- Never run `alembic downgrade` destructively or recreate the Neon project to fix an application issue.
+- Before a risky schema change, test it against a disposable Neon branch or PostgreSQL 16 test database. Export important data with `pg_dump` before major changes.
 
 ---
 
@@ -256,6 +270,9 @@ curl -i -X OPTIONS https://YOUR-RENDER-BACKEND.onrender.com/api/v1/sessions \
 - [ ] Unique 32+ char `SESSION_TOKEN_PEPPER` generated on Render (startup refuses weaker/blank peppers in production).
 - [ ] `CORS_ORIGINS` restricted to exact HTTPS Vercel origin(s); no `*`.
 - [ ] Public Render ingress trusts `CF-Connecting-IP` only when the service is not reachable by untrusted private-network callers; `X-Forwarded-For` is not used for rate-limit identity.
+- [ ] Render service remains on the `free` plan; do not add paid resources, persistent disks, or extra instances.
+- [ ] Neon project remains on the Free plan; monitor CU-hours, storage, and public data transfer.
+- [ ] Vercel project remains on Hobby and is used only for personal, non-commercial purposes.
 - [ ] All API responses emit `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 - [ ] No private secrets or DB URLs in any `VITE_*` variable or `dist/`.
 - [ ] Video files and webcam frames stay 100% browser-local; raw Bearer tokens stay in current-tab JS memory only and are hashed server-side (`compare_digest`) without appearing in logs.

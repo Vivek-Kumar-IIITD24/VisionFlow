@@ -1,28 +1,23 @@
-# Render Blueprint for VisionFlow 2.0 Backend & Managed PostgreSQL
-# Review plan, region, and billing choices carefully before authorizing provisioning in Render.
+# Render Blueprint for VisionFlow 2.0 Backend with external Neon PostgreSQL.
+# Uses free hosting; DATABASE_URL is supplied securely from Neon.
 # Native GitHub integration automatically deploys pushes to `main` once connected in Render.
-
-databases:
-  - name: visionflow-postgres
-    databaseName: visionflow
-    user: visionflow_app
-    # Choose plan explicitly in Render (e.g., free for short-lived evaluation, basic-256mb+ for persistent production)
-    plan: free
-    region: oregon
 
 services:
   - type: web
     name: visionflow-api
     runtime: docker
     branch: main
-    region: oregon
-    # Choose plan explicitly in Render (free sleeps on idle; starter+ recommended for always-on production)
+    region: singapore
+    # Free web service: spins down after 15 minutes without inbound traffic.
     plan: free
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
     healthCheckPath: /health/ready
-    # Executes Alembic migrations cleanly after image build and before routing live traffic
-    preDeployCommand: alembic upgrade head
+    # Free Render services do not support preDeployCommand.
+    # Run migrations before starting Uvicorn whenever the service boots.
+    dockerCommand: >-
+      /bin/sh -c 'alembic upgrade head &&
+      exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --proxy-headers'
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -30,10 +25,9 @@ services:
         value: INFO
       - key: ENABLE_DOCS
         value: "false"
+      # Neon PostgreSQL connection string; provide it during initial Blueprint creation.
       - key: DATABASE_URL
-        fromDatabase:
-          name: visionflow-postgres
-          property: connectionString
+        sync: false
       # Configure in Render Dashboard to your exact Vercel domain (e.g., https://visionflow.vercel.app)
       - key: CORS_ORIGINS
         sync: false
