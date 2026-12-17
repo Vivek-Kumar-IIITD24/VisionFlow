@@ -176,7 +176,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     # they consume the rate-limit budget.
     app.add_middleware(RateLimitMiddleware, limiter=rate_limiter, settings=settings)
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
-    app.add_middleware(RateLimitMiddleware, limiter=rate_limiter, settings=settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.parsed_cors_origins,

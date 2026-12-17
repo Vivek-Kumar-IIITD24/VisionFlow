@@ -81,20 +81,6 @@ class PayloadTooLargeError(AppError):
         )
 
 
-class RateLimitExceededError(AppError):
-    def __init__(
-        self,
-        retry_after_seconds: int,
-        message: str = "Rate limit exceeded for this endpoint. Please retry shortly.",
-    ) -> None:
-        super().__init__(
-            message=message,
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            code="RATE_LIMIT_EXCEEDED",
-            headers={"Retry-After": str(max(1, retry_after_seconds))},
-        )
-
-
 def _error_payload(
     request: Request,
     code: str,
