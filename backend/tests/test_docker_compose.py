@@ -61,7 +61,7 @@ def test_frontend_service_does_not_depend_on_backend_or_postgres_health() -> Non
 
 
 def test_vercel_and_render_deployment_manifests_match_architecture() -> None:
-    """Verifies Vercel SPA config and Render blueprint match production deployment design."""
+    """Verifies Vercel and Render manifests match the free-tier demo architecture."""
     import json
 
     vercel_data = json.loads((REPO_ROOT / "vercel.json").read_text(encoding="utf-8"))
@@ -72,12 +72,33 @@ def test_vercel_and_render_deployment_manifests_match_architecture() -> None:
     assert any("ort-wasm" in rule["source"] for rule in rewrites)
 
     render_text = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+
+    # Render Free Docker service and health check.
+    assert "type: web" in render_text
+    assert "runtime: docker" in render_text
+    assert "plan: free" in render_text
+    assert "region: singapore" in render_text
     assert "dockerfilePath: ./backend/Dockerfile" in render_text
     assert "healthCheckPath: /health/ready" in render_text
-    assert "preDeployCommand: alembic upgrade head" in render_text
-    assert 'value: "false"' in render_text
+
+    # Free services run migrations in the container startup command.
+    assert "dockerCommand:" in render_text
+    assert "alembic upgrade head" in render_text
+    assert "exec uvicorn" in render_text
+    assert "preDeployCommand:" not in render_text
+
+    # PostgreSQL is external (Neon), not provisioned as a Render database.
+    assert not any(line.strip() == "databases:" for line in render_text.splitlines())
+    assert "fromDatabase:" not in render_text
+    assert "key: DATABASE_URL" in render_text
+    assert render_text.count("sync: false") == 2
+
+    # Production environment and secrets remain configured.
     assert "value: production" in render_text
+    assert 'value: "false"' in render_text
     assert "key: CORS_ORIGINS" in render_text
+    assert "generateValue: true" in render_text
+    assert "key: TRUST_CF_CONNECTING_IP" in render_text
 
 
 def test_docker_env_example_exists_and_matches_compose_variables() -> None:
