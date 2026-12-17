@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 VALID_PROD_DB = "postgresql+asyncpg://prod_user:ProdStrongSecret99@db.internal:5432/visionflow"
 VALID_PROD_ORIGIN = "https://visionflow.vercel.app"
+VALID_PROD_PEPPER = "prod-strong-pepper-secret-0123456789abcdef"
 
 
 def test_production_settings_reject_unsafe_defaults() -> None:
@@ -30,6 +31,7 @@ def test_production_settings_reject_unsafe_defaults() -> None:
             debug=True,
             database_url=VALID_PROD_DB,
             cors_origins=VALID_PROD_ORIGIN,
+            session_token_pepper=VALID_PROD_PEPPER,
         )
 
     # Reject DB_ECHO=true in production
@@ -39,7 +41,46 @@ def test_production_settings_reject_unsafe_defaults() -> None:
             db_echo=True,
             database_url=VALID_PROD_DB,
             cors_origins=VALID_PROD_ORIGIN,
+            session_token_pepper=VALID_PROD_PEPPER,
         )
+
+
+@pytest.mark.parametrize(
+    "bad_pepper",
+    [
+        "",
+        "                                        ",
+        "short-secret-pepper",
+        "   short   padded   pepper   ",
+        "a" * 31,
+        ("a" * 31) + (" " * 10),
+    ],
+)
+def test_production_requires_strong_session_token_pepper_without_leaking(
+    bad_pepper: str,
+) -> None:
+    with pytest.raises(ValidationError, match="SESSION_TOKEN_PEPPER") as exc_info:
+        Settings(
+            environment="production",
+            database_url=VALID_PROD_DB,
+            cors_origins=VALID_PROD_ORIGIN,
+            session_token_pepper=bad_pepper,
+        )
+    if bad_pepper.strip():
+        assert bad_pepper.strip() not in str(exc_info.value)
+
+    # Exact 32 non-whitespace characters succeeds in production
+    valid_prod = Settings(
+        environment="production",
+        database_url=VALID_PROD_DB,
+        cors_origins=VALID_PROD_ORIGIN,
+        session_token_pepper="x" * 32,
+    )
+    assert len(valid_prod.session_token_pepper) == 32
+
+    # Development and test environments continue to allow blank optional pepper
+    assert Settings(environment="development", session_token_pepper="").session_token_pepper == ""
+    assert Settings(environment="test", session_token_pepper="").session_token_pepper == ""
 
 
 @pytest.mark.parametrize(
@@ -69,6 +110,7 @@ def test_production_rejects_invalid_or_dev_database_urls_without_leaking_secrets
             environment="production",
             database_url=bad_db_url,
             cors_origins=VALID_PROD_ORIGIN,
+            session_token_pepper=VALID_PROD_PEPPER,
         )
     err_text = str(exc_info.value)
     assert "ProdStrongSecret99" not in err_text
@@ -88,6 +130,16 @@ def test_production_rejects_invalid_or_dev_database_urls_without_leaking_secrets
             "postgresql+asyncpg://vf_app:RenderSecret88@dpg-internal-a/visionflow",
             "postgresql+psycopg2://vf_app:RenderSecret88@dpg-internal-a/visionflow",
         ),
+        (
+            "postgresql+asyncpg://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?ssl=require",
+            "postgresql+asyncpg://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?ssl=require",
+            "postgresql+psycopg2://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?sslmode=require",
+        ),
+        (
+            "postgresql://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?ssl=verify-full&application_name=vf",
+            "postgresql+asyncpg://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?ssl=verify-full&application_name=vf",
+            "postgresql+psycopg2://vf_app:RenderSecret88@dpg-internal-a:5432/visionflow?sslmode=verify-full&application_name=vf",
+        ),
     ],
 )
 def test_render_database_url_accepted_and_normalized_in_production(
@@ -99,11 +151,29 @@ def test_render_database_url_accepted_and_normalized_in_production(
         environment="production",
         database_url=render_url,
         cors_origins=VALID_PROD_ORIGIN,
+        session_token_pepper=VALID_PROD_PEPPER,
     )
     assert prod_settings.async_database_url == expected_async
     assert prod_settings.sync_database_url == expected_sync
     assert normalize_async_database_url(render_url) == expected_async
     assert normalize_sync_database_url(render_url) == expected_sync
+
+
+def test_normalize_sync_database_url_preserves_existing_sslmode_and_sqlite() -> None:
+    assert (
+        normalize_sync_database_url(
+            "postgresql+asyncpg://u:p@db.internal:5432/vf?ssl=require&sslmode=verify-full"
+        )
+        == "postgresql+psycopg2://u:p@db.internal:5432/vf?sslmode=verify-full"
+    )
+    assert (
+        normalize_sync_database_url("postgresql+psycopg2://u:p@db.internal:5432/vf?ssl=require")
+        == "postgresql+psycopg2://u:p@db.internal:5432/vf?sslmode=require"
+    )
+    assert (
+        normalize_sync_database_url("sqlite+aiosqlite:///./visionflow.db")
+        == "sqlite:///./visionflow.db"
+    )
 
 
 @pytest.mark.parametrize(
@@ -133,6 +203,7 @@ def test_production_rejects_unsafe_or_missing_cors_origins(bad_cors: str) -> Non
             environment="production",
             database_url=VALID_PROD_DB,
             cors_origins=bad_cors,
+            session_token_pepper=VALID_PROD_PEPPER,
         )
 
 
@@ -141,6 +212,7 @@ def test_production_accepts_valid_https_origins_and_dev_preserves_localhost() ->
         environment="production",
         database_url=VALID_PROD_DB,
         cors_origins="https://visionflow.vercel.app",
+        session_token_pepper=VALID_PROD_PEPPER,
     )
     assert single.parsed_cors_origins == ["https://visionflow.vercel.app"]
 
@@ -148,6 +220,7 @@ def test_production_accepts_valid_https_origins_and_dev_preserves_localhost() ->
         environment="production",
         database_url=VALID_PROD_DB,
         cors_origins="https://visionflow.vercel.app, https://www.visionflow.example:8443",
+        session_token_pepper=VALID_PROD_PEPPER,
     )
     assert multi.parsed_cors_origins == [
         "https://visionflow.vercel.app",
@@ -182,12 +255,16 @@ async def test_health_ready_returns_503_when_migrations_missing() -> None:
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            res = await client.get("/health/ready")
-        assert res.status_code == 503
-        body = res.json()
+            res = await client.get("/health/live")
+            assert res.status_code == 200
+            res_ready = await client.get("/health/ready")
+        assert res_ready.status_code == 503
+        assert res_ready.headers.get("x-content-type-options") == "nosniff"
+        assert res_ready.headers.get("cache-control") == "no-store"
+        body = res_ready.json()
         assert body["status"] == "not_ready"
         assert body["database"] == "migrations_pending"
-        assert "alembic" not in res.text.lower()
+        assert "alembic" not in res_ready.text.lower()
     finally:
         await unmigrated_mgr.dispose()
 
@@ -205,7 +282,7 @@ async def test_cors_preflight_allowed_disallowed_and_authenticated_requests(
         environment="production",
         database_url=VALID_PROD_DB,
         cors_origins=f"{prod_origin},{custom_origin}",
-        session_token_pepper="prod-pepper-value",
+        session_token_pepper=VALID_PROD_PEPPER,
     )
     prod_app = create_app(settings_override=prod_settings)
 

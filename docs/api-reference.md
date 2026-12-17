@@ -9,8 +9,9 @@ Interactive Swagger UI (`/docs`) and OpenAPI JSON (`/openapi.json`) are enabled 
 ## 1. Conventions & Error Envelope
 
 - **Authentication**: All session-owned routes require `Authorization: Bearer <SESSION_TOKEN>`. Never pass tokens in URL query strings.
-- **Correlation Header**: Every response includes `X-Request-ID`.
-- **Request Body Limit**: Payloads exceeding `MAX_REQUEST_BODY_BYTES` (default `524,288` bytes) return `413 Payload Too Large`.
+- **Correlation & Security Headers**: Every response includes `X-Request-ID`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+- **Request Body & Payload Guardrails**: Payloads exceeding `MAX_REQUEST_BODY_BYTES` (default `524,288` bytes) return `413 Payload Too Large`. `settings_json` is bounded to `16,384` UTF-8 bytes serialized, max nesting depth `6`, max `128` keys/items, and finite JSON numbers.
+- **Rate Limiting (`429 Too Many Requests`)**: Anonymous write endpoints enforce per-IP sliding-window limits (`RATE_LIMIT_SESSION_CREATE_PER_MIN`, `RATE_LIMIT_EVENT_BATCH_PER_MIN`, `RATE_LIMIT_WRITE_PER_MIN`) returning `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header. `/health/live`, `/health/ready`, and `OPTIONS` CORS preflights are exempt.
 - **Null / N/A Semantics**:
   - For `detector_method: "yolox"`, `average_road_occupancy_pct` is always `null` (road occupancy is computed from foreground segmentation masks in Classical CV only).
   - For `detector_method: "classical"`, `average_inference_ms` and per-event `confidence` / `class_id` are always `null`.
@@ -84,6 +85,7 @@ Content-Type: application/json
 - **`403 Forbidden`**: `Idempotency-Key` already exists with a different Bearer token (verified in constant time before payload/tombstone checks; leaks no session ID or token hash).
 - **`409 Conflict` (`IDEMPOTENCY_CONFLICT`)**: `Idempotency-Key` and Bearer token match an active session, but the creation payload fingerprint differs.
 - **`410 Gone` (`SESSION_DELETED`)**: `Idempotency-Key` matches a deleted session tombstone; the session will never be recreated.
+- **`429 Too Many Requests` (`RATE_LIMIT_EXCEEDED`)**: Client exceeded `RATE_LIMIT_SESSION_CREATE_PER_MIN`; inspect `Retry-After`.
 
 ### `GET /api/v1/sessions/{session_id}`
 *Auth required (`Bearer`)* — Returns session metadata and summary metrics (`200 OK`). Returns `401` if header is missing/malformed, `403` if token does not own the session, `404` if not found.
@@ -105,7 +107,7 @@ Content-Type: application/json
 ## 4. Vehicle Crossing Event Endpoints
 
 ### `POST /api/v1/sessions/{session_id}/events/batch`
-*Auth required (`Bearer`)* — Idempotently ingests `1` to `100` confirmed crossing events inside a single database transaction.
+*Auth required (`Bearer`)* — Idempotently ingests `1` to `MAX_EVENT_BATCH_SIZE` (default & ceiling: `100`) confirmed crossing events inside a single database transaction.
 
 **Request Body**:
 ```json

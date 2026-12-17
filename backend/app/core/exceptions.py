@@ -16,11 +16,18 @@ logger = logging.getLogger("visionflow.errors")
 class AppError(Exception):
     """Base domain error with explicit HTTP status and machine-readable code."""
 
-    def __init__(self, message: str, status_code: int = 400, code: str = "BAD_REQUEST") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        code: str = "BAD_REQUEST",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.code = code
+        self.headers = headers
 
 
 class UnauthorizedError(AppError):
@@ -97,11 +104,15 @@ def register_exception_handlers(app: FastAPI, *, is_production: bool) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        headers: dict[str, str] = {}
+        if exc.status_code == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+        if exc.headers:
+            headers.update(exc.headers)
         return JSONResponse(
             status_code=exc.status_code,
             content=_error_payload(request, exc.code, exc.message),
-            headers=headers,
+            headers=headers or None,
         )
 
     @app.exception_handler(HTTPException)
@@ -199,6 +210,17 @@ def register_exception_handlers(app: FastAPI, *, is_production: bool) -> None:
             },
         )
         detail = None if is_production else str(exc)
+
+        # ServerErrorMiddleware sends this response outside the request-logging
+        # middleware, so attach the correlation ID explicitly.
+        response_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        request_id = getattr(request.state, "request_id", None)
+        if request_id:
+            response_headers["X-Request-ID"] = request_id
+
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content=_error_payload(
@@ -207,4 +229,5 @@ def register_exception_handlers(app: FastAPI, *, is_production: bool) -> None:
                 "An unexpected server error occurred.",
                 details=detail,
             ),
+            headers=response_headers,
         )

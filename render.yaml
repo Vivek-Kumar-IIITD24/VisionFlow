@@ -40,3 +40,6 @@ services:
       # Cryptographically generated server-side HMAC pepper for session token hashes
       - key: SESSION_TOKEN_PEPPER
         generateValue: true
+      # Public Render web-service traffic passes through Cloudflare.
+      - key: TRUST_CF_CONNECTING_IP
+        value: "true"

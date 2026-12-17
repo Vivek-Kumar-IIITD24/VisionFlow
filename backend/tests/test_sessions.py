@@ -319,3 +319,157 @@ async def test_historical_session_without_idempotency_key_remains_operable(
 
     del_res = await api_client.delete(f"/api/v1/sessions/{historical_id}", headers=headers)
     assert del_res.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_settings_json_bounds_enforced_on_create_and_patch(
+    api_client: AsyncClient,
+) -> None:
+    from app.schemas.session import SessionCreateRequest, SessionUpdateRequest
+    from pydantic import ValidationError
+
+    # 1. Valid realistic frontend settings payload succeeds
+    _key, token, create_headers = _make_create_headers()
+    valid_settings = {
+        "sceneMode": "DAY",
+        "roiStart": 0.35,
+        "roiEnd": 0.95,
+        "lineOrientation": "horizontal",
+        "lineRatio": 0.6,
+        "confidenceThreshold": 0.35,
+        "nmsIouThreshold": 0.45,
+    }
+    create_res = await api_client.post(
+        "/api/v1/sessions",
+        headers=create_headers,
+        json={
+            "source_type": "upload",
+            "source_label": "settings_ok.mp4",
+            "detector_method": "yolox",
+            "settings_json": valid_settings,
+        },
+    )
+    assert create_res.status_code == 201
+    sid = create_res.json()["session"]["id"]
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    # 2. Oversized settings_json (> 16 KB) rejected on POST and PATCH
+    oversized_settings = {"blob": "x" * 17_000}
+    over_create = await api_client.post(
+        "/api/v1/sessions",
+        headers=_make_create_headers()[2],
+        json={
+            "source_type": "upload",
+            "source_label": "settings_big.mp4",
+            "detector_method": "classical",
+            "settings_json": oversized_settings,
+        },
+    )
+    assert over_create.status_code == 422
+    assert over_create.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    over_patch = await api_client.patch(
+        f"/api/v1/sessions/{sid}",
+        headers=auth_headers,
+        json={"settings_json": oversized_settings},
+    )
+    assert over_patch.status_code == 422
+
+    # 3. Deeply nested settings_json (> 6 levels) rejected on POST and PATCH
+    deep_settings: dict[str, object] = {"leaf": 1}
+    for _ in range(6):
+        deep_settings = {"nested": deep_settings}
+
+    deep_create = await api_client.post(
+        "/api/v1/sessions",
+        headers=_make_create_headers()[2],
+        json={
+            "source_type": "upload",
+            "source_label": "settings_deep.mp4",
+            "detector_method": "classical",
+            "settings_json": deep_settings,
+        },
+    )
+    assert deep_create.status_code == 422
+
+    deep_patch = await api_client.patch(
+        f"/api/v1/sessions/{sid}",
+        headers=auth_headers,
+        json={"settings_json": deep_settings},
+    )
+    assert deep_patch.status_code == 422
+
+    # 4. Excessive node/key count (> 128) rejected
+    many_keys = {f"k{i}": i for i in range(130)}
+    many_create = await api_client.post(
+        "/api/v1/sessions",
+        headers=_make_create_headers()[2],
+        json={
+            "source_type": "upload",
+            "source_label": "settings_many.mp4",
+            "detector_method": "classical",
+            "settings_json": many_keys,
+        },
+    )
+    assert many_create.status_code == 422
+
+    # 5. Non-finite float (NaN / Infinity) rejected by schema & raw JSON endpoint
+    with pytest.raises(ValidationError):
+        SessionCreateRequest.model_validate(
+            {
+                "source_type": "upload",
+                "source_label": "nan.mp4",
+                "detector_method": "classical",
+                "settings_json": {"lineRatio": float("nan")},
+            }
+        )
+    with pytest.raises(ValidationError):
+        SessionUpdateRequest.model_validate({"settings_json": {"lineRatio": float("inf")}})
+
+
+@pytest.mark.asyncio
+async def test_non_finite_settings_json_rejected_over_http(
+    api_client: AsyncClient,
+) -> None:
+    # Send literal JSON bytes because Python's normal JSON encoder
+    # does not emit NaN by default.
+    _key, _token, invalid_headers = _make_create_headers()
+
+    invalid_create_body = (
+        b'{"source_type":"upload","source_label":"nan.mp4",'
+        b'"detector_method":"classical","settings_json":{"lineRatio":NaN}}'
+    )
+
+    invalid_create = await api_client.post(
+        "/api/v1/sessions",
+        content=invalid_create_body,
+        headers={**invalid_headers, "Content-Type": "application/json"},
+    )
+    assert invalid_create.status_code == 422
+
+    # Create a valid session before testing the authenticated PATCH route.
+    _key, token, create_headers = _make_create_headers()
+
+    create_res = await api_client.post(
+        "/api/v1/sessions",
+        headers=create_headers,
+        json={
+            "source_type": "upload",
+            "source_label": "finite-settings.mp4",
+            "detector_method": "classical",
+        },
+    )
+    assert create_res.status_code == 201
+
+    session_id = create_res.json()["session"]["id"]
+    assert create_res.json()["access_token"] == token
+
+    invalid_patch = await api_client.patch(
+        f"/api/v1/sessions/{session_id}",
+        content=b'{"settings_json":{"lineRatio":Infinity}}',
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    assert invalid_patch.status_code == 422
